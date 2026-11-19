@@ -1,0 +1,691 @@
+// The CRM API, independent of where it runs: it takes a web Request and returns a Response.
+// Storage comes from outside: SQLite + a folder in the office (app.ts), Postgres + Netlify Blobs on Netlify (netlify/functions/api.ts).
+import { scryptSync, randomBytes, timingSafeEqual, createHash, randomUUID } from 'node:crypto';
+import { parseBackup, migrateDeals, migrateTasks, refreshStageColors, dateKey, type Backup, type Stage } from '../src/logic.ts';
+import { campaignHtml, validEmail } from '../src/crm.ts';
+
+export const ROW_COLLECTIONS = ['deals', 'clients', 'companies', 'leads', 'timeline', 'invoices', 'tasks', 'employees', 'activities', 'projects', 'products', 'docs', 'feed', 'kb', 'messages', 'campaigns', 'stock', 'resources', 'bookings', 'flows', 'templates', 'trash'];
+/** Stored as one record (id "all") because order or shape matters as a whole. */
+export const WHOLE_COLLECTIONS = ['stages', 'pipelines', 'rules', 'settings', 'fields', 'lists'];
+/** Shared configuration: only administrators may change it. */
+const ADMIN_ONLY = new Set([...WHOLE_COLLECTIONS, 'campaigns']);
+type Role = 'admin' | 'completo' | 'propri' | 'lettura';
+const ROLES: Role[] = ['admin', 'completo', 'propri', 'lettura'];
+const COLLECTIONS = new Set([...ROW_COLLECTIONS, ...WHOLE_COLLECTIONS]);
+
+const SESSION_DAYS = 30;
+const MAX_JSON = 2 * 1024 * 1024;
+export const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const COOKIE = 'crm_session';
+
+export class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// ---- Storage the API needs --------------------------------------------------
+
+/** SQL with "?" placeholders, written to run unchanged on SQLite and Postgres. */
+export interface Db {
+  all<T>(sql: string, params?: unknown[]): Promise<T[]>;
+  get<T>(sql: string, params?: unknown[]): Promise<T | undefined>;
+  run(sql: string, params?: unknown[]): Promise<void>;
+  /** One writer at a time: the change feed relies on writes committing in "seq" order. */
+  tx<T>(fn: (db: Db) => Promise<T>): Promise<T>;
+}
+
+export interface Files {
+  put(id: string, body: Uint8Array): Promise<void>;
+  get(id: string): Promise<Uint8Array | null>;
+  delete(id: string): Promise<void>;
+  clear(): Promise<void>;
+}
+
+/** Full backups kept by the server (same JSON as "Scarica backup"): daily, before each restore, and made by hand. */
+export interface Backups {
+  list(): Promise<{ name: string; size: number }[]>;
+  get(name: string): Promise<Uint8Array | null>;
+  put(name: string, body: Uint8Array): Promise<void>;
+  delete(name: string): Promise<void>;
+}
+export const BACKUP_NAME_RE = /^(giornaliero|prima-del-ripristino|manuale)-[\d-]{10,19}\.json$/;
+/** How many copies of each kind are kept: older ones are deleted. */
+const KEEP: Record<string, number> = { giornaliero: 14, 'prima-del-ripristino': 5, manuale: 10 };
+const LOG_DAYS = 365;
+/** Not written to the log: they are logs themselves, or private (chat). */
+const UNLOGGED = new Set(['feed', 'timeline', 'messages']);
+/** A readable name for a record in the log. */
+const labelOf = (d: Record<string, unknown> | null) =>
+  String([d?.title, d?.name, d?.number, d?.subject].find(v => typeof v === 'string' && v.trim()) ?? '').slice(0, 120);
+
+export interface ApiOptions {
+  db: Db;
+  files: Files;
+  backups: Backups;
+  maxFile: number; // upload limit per document
+  maxRestore: number;
+  setupKey?: string; // where there is no "server computer" (Netlify), the first administrator needs this code
+  beforeRestore?: () => Promise<void> | void; // e.g. keep today's copy of the data before it is replaced
+}
+export interface ClientInfo {
+  ip: string;
+  loopback: boolean; // the request comes from the server computer itself
+}
+
+// ---- Passwords and sessions -----------------------------------------------
+
+export function hashPassword(password: string): string {
+  const salt = randomBytes(16);
+  return `scrypt$${salt.toString('base64')}$${scryptSync(password, salt, 32).toString('base64')}`;
+}
+
+export function verifyPassword(password: string, stored: string): boolean {
+  const [, salt, hash] = stored.split('$');
+  if (!salt || !hash) return false;
+  const expected = Buffer.from(hash, 'base64');
+  const actual = scryptSync(password, Buffer.from(salt, 'base64'), expected.length);
+  return timingSafeEqual(actual, expected);
+}
+
+const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+const SECURITY_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'same-origin' };
+
+const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...SECURITY_HEADERS, ...headers } });
+
+/** Reads a request body, refusing it as soon as it passes the limit. */
+async function readBody(req: Request, limit: number): Promise<Uint8Array> {
+  if (Number(req.headers.get('content-length') ?? 0) > limit) throw new HttpError(413, 'Richiesta troppo grande.');
+  if (!req.body) return new Uint8Array();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = req.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > limit) {
+      await reader.cancel();
+      throw new HttpError(413, 'Richiesta troppo grande.');
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
+}
+async function readJson(req: Request, limit = MAX_JSON) {
+  try {
+    return JSON.parse(new TextDecoder().decode(await readBody(req, limit)));
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    throw new HttpError(400, 'JSON non valido.');
+  }
+}
+
+const validPassword = (p: unknown): p is string => typeof p === 'string' && p.length >= 8 && p.length <= 200;
+const validUsername = (u: unknown): u is string => typeof u === 'string' && /^[\w.@-]{3,40}$/.test(u);
+
+export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, beforeRestore }: ApiOptions) {
+  /** One line of the activity log. */
+  const audit = (who: string, action: string, collection = '', recordId = '', label = '', d: Db = db) =>
+    d.run('INSERT INTO audit (at, username, action, collection, record_id, label) VALUES (?, ?, ?, ?, ?, ?)', [Date.now(), who.slice(0, 64), action, collection, recordId, label.slice(0, 200)]);
+  const getMeta = async (key: string, fallback: string, d: Db = db) => (await d.get<{ value: string }>('SELECT value FROM meta WHERE key = ?', [key]))?.value ?? fallback;
+  const setMeta = (key: string, value: string, d: Db = db) => d.run('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value', [key, value]);
+  /** Adds one to a counter and returns the new value, in a single statement so two requests never get the same number. */
+  const bump = async (key: string, d: Db = db) =>
+    Number((await d.get<{ value: string }>("INSERT INTO meta (key, value) VALUES (?, '1') ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(meta.value AS INTEGER) + 1 AS TEXT) RETURNING value", [key]))!.value);
+  let epochReady: Promise<void> | null = null;
+  const ensureEpoch = () => (epochReady ??= db.run('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING', ['epoch', randomUUID()]));
+
+  // Writes go through a transaction (Db.tx), so "seq" values commit in order.
+  const writeRecord = async (d: Db, collection: string, id: string, data: unknown, by: string) =>
+    d.run('INSERT INTO records (collection, id, data, seq, deleted, "by") VALUES (?, ?, ?, ?, 0, ?) ON CONFLICT (collection, id) DO UPDATE SET data = excluded.data, seq = excluded.seq, deleted = 0, "by" = excluded."by"', [
+      collection, id, JSON.stringify(data), await bump('seq', d), by,
+    ]);
+  const deleteRecord = async (d: Db, collection: string, id: string, by: string) => {
+    const exists = await d.get('SELECT 1 AS x FROM records WHERE collection = ? AND id = ? AND deleted = 0', [collection, id]);
+    if (exists) await d.run('UPDATE records SET data = NULL, deleted = 1, seq = ?, "by" = ? WHERE collection = ? AND id = ?', [await bump('seq', d), by, collection, id]);
+  };
+
+  // ---- Login throttling: 10 failures per address in 15 minutes, kept in the database (Netlify runs many instances) ----
+  const tooManyFailures = async (ip: string) =>
+    Number((await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM login_failures WHERE ip = ? AND at > ?', [ip, Date.now() - 15 * 60_000]))?.n ?? 0) >= 10;
+  const recordFailure = async (ip: string) => {
+    await db.run('DELETE FROM login_failures WHERE at < ?', [Date.now() - 15 * 60_000]);
+    await db.run('INSERT INTO login_failures (ip, at) VALUES (?, ?)', [ip, Date.now()]);
+  };
+
+  type User = { id: string; username: string; employee_id: string; admin: number; role: string };
+  const tokenOf = (req: Request) => /(?:^|;\s*)crm_session=([A-Za-z0-9_-]+)/.exec(req.headers.get('cookie') ?? '')?.[1];
+  const userOf = async (req: Request): Promise<User | null> => {
+    const token = tokenOf(req);
+    if (!token) return null;
+    const row = await db.get<User & { expires: number }>(
+      'SELECT u.id, u.username, u.employee_id, u.admin, u.role, s.expires FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?',
+      [sha256(token)],
+    );
+    if (!row || Number(row.expires) < Date.now()) return null;
+    return row;
+  };
+  const sessionCookie = (req: Request, value: string, maxAge: number) =>
+    `${COOKIE}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${new URL(req.url).protocol === 'https:' ? '; Secure' : ''}`;
+  const startSession = async (req: Request, userId: string) => {
+    const token = randomBytes(32).toString('base64url');
+    await db.run('DELETE FROM sessions WHERE expires < ?', [Date.now()]);
+    await db.run('INSERT INTO sessions (token_hash, user_id, expires) VALUES (?, ?, ?)', [sha256(token), userId, Date.now() + SESSION_DAYS * 86_400_000]);
+    return sessionCookie(req, token, SESSION_DAYS * 86_400);
+  };
+  const roleOf = (u: User): Role => (Number(u.admin) ? 'admin' : ROLES.includes(u.role as Role) ? (u.role as Role) : 'completo');
+  const publicUser = (u: User) => ({ id: u.id, username: u.username, employeeId: u.employee_id, admin: Boolean(Number(u.admin)), role: roleOf(u) });
+
+  // ---- What a "propri" user may see: their own deals and leads, and what hangs off them ----
+  type Rec = { id: string; ownerId?: string; dealId?: string; ownerType?: string; [k: string]: unknown };
+  const ownership = async () => {
+    const owner = new Map<string, string>(); // "deals:id" / "leads:id" → ownerId
+    const rows = await db.all<{ collection: string; id: string; data: string }>("SELECT collection, id, data FROM records WHERE deleted = 0 AND collection IN ('deals', 'leads')");
+    for (const r of rows) owner.set(`${r.collection}:${r.id}`, (JSON.parse(r.data) as Rec).ownerId ?? '');
+    return owner;
+  };
+  /** The deal or lead a record belongs to, if any. */
+  const parentOf = (collection: string, d: Rec): string | null => {
+    if (collection === 'activities' && d.leadId) return `leads:${d.leadId}`;
+    if (collection === 'activities' || collection === 'invoices') return d.dealId ? `deals:${d.dealId}` : null;
+    if ((collection === 'timeline' || collection === 'docs') && (d.ownerType === 'deal' || d.ownerType === 'lead')) return `${d.ownerType}s:${d.ownerId}`;
+    return null;
+  };
+  const visibleTo = (emp: string, owner: Map<string, string>) => (collection: string, d: Rec) => {
+    if (collection === 'deals' || collection === 'leads') return d.ownerId === emp;
+    const parent = parentOf(collection, d);
+    return parent === null || !owner.has(parent) || owner.get(parent) === emp;
+  };
+
+  /** Chat messages: the general channel ("tutti") for everyone, direct messages only for sender and recipient. */
+  const messageVisible = (emp: string, d: Rec) => d.to === 'tutti' || d.from === emp || d.to === emp;
+
+  // ---- Brevo (email campaigns): the key stays on the server ----
+  const brevo = async (key: string, pathname: string, body?: unknown) => {
+    const base = process.env.BREVO_API ?? 'https://api.brevo.com/v3'; // tests point this at a fake
+    let r: Response;
+    try {
+      r = await fetch(base + pathname, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { 'api-key': key, accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch {
+      throw new HttpError(400, 'Brevo non raggiungibile: controlla la connessione a internet del server.');
+    }
+    const text = await r.text();
+    let parsed: Record<string, any> = {};
+    try {
+      parsed = text ? JSON.parse(text) : {};
+    } catch {
+      /* empty or not JSON */
+    }
+    if (!r.ok) throw new HttpError(400, `Brevo: ${parsed.message ?? `errore ${r.status}`}`);
+    return parsed;
+  };
+
+  // ---- Data snapshot used by load, backup and restore ----
+  const allRecords = async () => {
+    const rows = await db.all<{ collection: string; id: string; data: string }>('SELECT collection, id, data FROM records WHERE deleted = 0 ORDER BY seq');
+    const out: Record<string, unknown[]> = Object.fromEntries([...COLLECTIONS].map(c => [c, []]));
+    for (const r of rows) out[r.collection]?.push(JSON.parse(r.data));
+    return out;
+  };
+
+  async function restore(backup: Backup, by: string, user: User) {
+    const raw = (key: string) => (backup.data[`affari.${key}`] ? JSON.parse(backup.data[`affari.${key}`]) : undefined);
+    // Old browser backups use the earlier data shapes: convert once here, so clients never have to.
+    const md = migrateDeals(raw('deals') ?? [], raw('clients') ?? []);
+    const mt = migrateTasks(raw('tasks') ?? [], raw('employees') ?? []);
+    const rows: Record<string, unknown[]> = {
+      deals: md.deals, clients: md.clients, tasks: mt.tasks, employees: mt.employees,
+      activities: raw('activities') ?? [], projects: raw('projects') ?? [], products: raw('products') ?? [],
+      docs: raw('docs') ?? [], feed: raw('feed') ?? [], kb: raw('kb') ?? [], messages: raw('messages') ?? [], campaigns: raw('campaigns') ?? [],
+      stock: raw('stock') ?? [], resources: raw('resources') ?? [], bookings: raw('bookings') ?? [], flows: raw('flows') ?? [], templates: raw('templates') ?? [], trash: raw('trash') ?? [],
+      companies: raw('companies') ?? [], leads: raw('leads') ?? [], timeline: raw('timeline') ?? [], invoices: raw('invoices') ?? [],
+    };
+    const settings = raw('settings');
+    if (settings) delete settings.meId; // who you are now comes from the login
+    const whole: Record<string, unknown> = { stages: raw('stages') && refreshStageColors(raw('stages') as Stage[]), pipelines: raw('pipelines'), rules: raw('rules'), settings, fields: raw('fields'), lists: raw('lists') };
+    const fileList = backup.files.filter(f => ID_RE.test(f.id));
+
+    // The person restoring keeps a matching employee: the one with the same name in the backup (moving to a new server), or their current one.
+    const myEmployee = (await db.get<{ data: string }>("SELECT data FROM records WHERE collection = 'employees' AND id = ? AND deleted = 0", [user.employee_id]))?.data;
+    const me = myEmployee ? (JSON.parse(myEmployee) as { id: string; name: string }) : null;
+    const employees = rows.employees as { id: string; name: string }[];
+    const sameName = me && employees.find(e => e.name?.trim().toLowerCase() === me.name.trim().toLowerCase());
+    if (me && !sameName && !employees.some(e => e.id === me.id)) employees.push(me);
+
+    await db.tx(async d => {
+      await d.run('DELETE FROM records');
+      await d.run('DELETE FROM files');
+      for (const [c, list] of Object.entries(rows)) {
+        for (const item of list as { id?: unknown }[]) {
+          if (item && typeof item.id === 'string' && ID_RE.test(item.id)) await writeRecord(d, c, item.id, item, by);
+        }
+      }
+      for (const [c, value] of Object.entries(whole)) if (value !== undefined) await writeRecord(d, c, 'all', { id: 'all', value }, by);
+      for (const f of fileList) await d.run('INSERT INTO files (id, type, size) VALUES (?, ?, ?)', [f.id, f.type, Buffer.byteLength(f.data, 'base64')]);
+      if (sameName) await d.run('UPDATE users SET employee_id = ? WHERE id = ?', [sameName.id, user.id]);
+      await setMeta('epoch', randomUUID(), d); // every open browser reloads on its next poll
+    });
+    await files.clear();
+    for (const f of fileList) await files.put(f.id, Buffer.from(f.data, 'base64'));
+  }
+
+  /** The backup as a stream: documents are added one at a time instead of all held in memory. */
+  async function backupStream(): Promise<ReadableStream<Uint8Array>> {
+    const recs = await allRecords();
+    const data: Record<string, string> = {};
+    for (const c of ROW_COLLECTIONS) data[`affari.${c}`] = JSON.stringify(recs[c]);
+    for (const c of WHOLE_COLLECTIONS) {
+      const v = (recs[c][0] as { value?: unknown } | undefined)?.value;
+      if (v !== undefined) data[`affari.${c}`] = JSON.stringify(v);
+    }
+    const list = await db.all<{ id: string; type: string }>('SELECT id, type FROM files');
+    const enc = new TextEncoder();
+    let i = 0;
+    let first = true;
+    return new ReadableStream({
+      start(c) {
+        c.enqueue(enc.encode(`{"app":"crm-affari","version":1,"createdAt":${Date.now()},"data":${JSON.stringify(data)},"files":[`));
+      },
+      async pull(c) {
+        while (i < list.length) {
+          const f = list[i++];
+          const body = await files.get(f.id);
+          if (!body) continue; // a document whose upload never completed
+          c.enqueue(enc.encode(`${first ? '' : ','}${JSON.stringify({ id: f.id, type: f.type, data: Buffer.from(body).toString('base64') })}`));
+          first = false;
+          return;
+        }
+        c.enqueue(enc.encode(']}'));
+        c.close();
+      },
+    });
+  }
+
+  // ---- Copies kept on the server ----
+  const pad = (n: number) => String(n).padStart(2, '0');
+  /** "2026-11-09-14-30-05" from a copy's name, so the kinds sort together by time. */
+  const stamp = (name: string) => /(\d{4}-[\d-]+)\.json$/.exec(name)?.[1] ?? '';
+  async function snapshot(kind: 'giornaliero' | 'prima-del-ripristino' | 'manuale'): Promise<string> {
+    const n = new Date();
+    const name = kind === 'giornaliero' ? `${kind}-${dateKey(n)}.json` : `${kind}-${dateKey(n)}-${pad(n.getHours())}-${pad(n.getMinutes())}-${pad(n.getSeconds())}.json`;
+    // shortcut: the whole backup is held in memory once; fine up to a few hundred MB, stream it into storage if documents grow past that.
+    await backups.put(name, new Uint8Array(await new Response(await backupStream()).arrayBuffer()));
+    const same = (await backups.list()).map(b => b.name).filter(b => b.startsWith(`${kind}-`) && BACKUP_NAME_RE.test(b)).sort((a, b) => stamp(a).localeCompare(stamp(b)));
+    for (const old of same.slice(0, -KEEP[kind])) await backups.delete(old);
+    return name;
+  }
+  /** Every restore first keeps a copy of what it replaces, and is written to the log. */
+  async function restoreSafely(backup: Backup, by: string, user: User, from: string) {
+    await beforeRestore?.();
+    const kept = await snapshot('prima-del-ripristino');
+    await restore(backup, by, user);
+    await audit(user.username, 'ripristino', '', '', `${from}; stato precedente salvato in ${kept}`);
+  }
+  /** Run once a day: today's copy (if not made yet), and log lines older than a year removed. */
+  async function daily() {
+    if (!(await backups.list()).some(b => b.name === `giornaliero-${dateKey(new Date())}.json`)) await snapshot('giornaliero');
+    await db.run('DELETE FROM audit WHERE at < ?', [Date.now() - LOG_DAYS * 86_400_000]);
+  }
+
+  // ---- Routes ----
+  async function api(req: Request, info: ClientInfo): Promise<Response> {
+    await ensureEpoch();
+    const url = new URL(req.url);
+    const method = req.method;
+    const p = url.pathname;
+    // CSRF: browsers cannot add this header to cross-site form posts, and the cookie is SameSite=Strict.
+    if (method !== 'GET' && req.headers.get('x-requested-with') !== 'crm') throw new HttpError(403, 'Richiesta non consentita.');
+    const ip = info.ip;
+    const clientId = (req.headers.get('x-client-id') ?? '').slice(0, 64);
+
+    if (p === '/api/setup' && method === 'GET') {
+      const count = Number((await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM users'))!.n);
+      // "local": this browser may create the first administrator; "key": it must type the installation code to do so.
+      return json(200, info.loopback ? { needed: count === 0, local: true } : { needed: count === 0, local: Boolean(setupKey), key: Boolean(setupKey) });
+    }
+    if (p === '/api/setup' && method === 'POST') {
+      const { username, password, name, key } = await readJson(req);
+      // The first administrator: from the server computer itself, or (online) with the installation code.
+      if (!info.loopback && !(setupKey && typeof key === 'string' && key.length === setupKey.length && timingSafeEqual(Buffer.from(key), Buffer.from(setupKey)))) {
+        throw new HttpError(403, setupKey ? 'Codice di installazione sbagliato.' : 'Il primo accesso si crea dal computer che fa da server.');
+      }
+      if (!validUsername(username) || !validPassword(password) || typeof name !== 'string' || !name.trim()) {
+        throw new HttpError(400, 'Nome utente (3-40 caratteri), nome e password (almeno 8 caratteri) sono obbligatori.');
+      }
+      const userId = await db.tx(async d => {
+        if (Number((await d.get<{ n: number }>('SELECT COUNT(*) AS n FROM users'))!.n) > 0) throw new HttpError(409, 'Il primo accesso è già stato creato.');
+        const employeeId = randomUUID().replace(/-/g, '').slice(0, 16);
+        await writeRecord(d, 'employees', employeeId, { id: employeeId, name: name.trim(), role: 'Amministratore', email: '', phone: '', createdAt: Date.now() }, clientId);
+        const id = randomUUID();
+        await d.run("INSERT INTO users (id, username, pass, employee_id, admin, role, created_at) VALUES (?, ?, ?, ?, 1, 'admin', ?)", [id, username, hashPassword(password), employeeId, Date.now()]);
+        return id;
+      });
+      return json(200, { ok: true }, { 'Set-Cookie': await startSession(req, userId) });
+    }
+    if (p === '/api/login' && method === 'POST') {
+      if (await tooManyFailures(ip)) throw new HttpError(429, 'Troppi tentativi sbagliati. Riprova fra 15 minuti.');
+      const { username, password } = await readJson(req);
+      const u = typeof username === 'string' ? await db.get<{ id: string; pass: string }>('SELECT id, pass FROM users WHERE lower(username) = lower(?)', [username]) : undefined;
+      if (!u || typeof password !== 'string' || !verifyPassword(password, u.pass)) {
+        await recordFailure(ip);
+        await audit(typeof username === 'string' ? username : '', 'accesso fallito', '', '', `da ${ip}`);
+        throw new HttpError(401, 'Nome utente o password sbagliati.');
+      }
+      await db.run('DELETE FROM login_failures WHERE ip = ?', [ip]);
+      await audit(username, 'accesso', '', '', `da ${ip}`);
+      return json(200, { ok: true }, { 'Set-Cookie': await startSession(req, u.id) });
+    }
+
+    const user = await userOf(req);
+    if (!user) throw new HttpError(401, 'Accesso richiesto.');
+
+    if (p === '/api/logout' && method === 'POST') {
+      const token = tokenOf(req);
+      if (token) await db.run('DELETE FROM sessions WHERE token_hash = ?', [sha256(token)]);
+      return json(200, { ok: true }, { 'Set-Cookie': sessionCookie(req, '', 0) });
+    }
+    if (p === '/api/me' && method === 'GET') return json(200, { ...publicUser(user), maxFile });
+    if (p === '/api/me/password' && method === 'POST') {
+      const { current, password } = await readJson(req);
+      const row = (await db.get<{ pass: string }>('SELECT pass FROM users WHERE id = ?', [user.id]))!;
+      if (typeof current !== 'string' || !verifyPassword(current, row.pass)) throw new HttpError(400, 'La password attuale non è corretta.');
+      if (!validPassword(password)) throw new HttpError(400, 'La nuova password deve avere almeno 8 caratteri.');
+      await db.run('UPDATE users SET pass = ? WHERE id = ?', [hashPassword(password), user.id]);
+      await audit(user.username, 'password cambiata');
+      return json(200, { ok: true });
+    }
+
+    if (p === '/api/data' && method === 'GET') {
+      const collections = await allRecords();
+      if (roleOf(user) === 'propri') {
+        const visible = visibleTo(user.employee_id, await ownership());
+        for (const c of Object.keys(collections)) collections[c] = (collections[c] as Rec[]).filter(d => visible(c, d));
+      }
+      collections.messages = (collections.messages as Rec[]).filter(d => messageVisible(user.employee_id, d));
+      return json(200, { seq: Number(await getMeta('seq', '0')), epoch: await getMeta('epoch', ''), collections });
+    }
+    if (p === '/api/changes' && method === 'GET') {
+      const since = Number(url.searchParams.get('since') ?? 0) || 0;
+      const rows = await db.all<{ collection: string; id: string; data: string | null; deleted: number; seq: number; by: string }>(
+        'SELECT collection, id, data, deleted, seq, "by" FROM records WHERE seq > ? ORDER BY seq LIMIT 5000',
+        [since],
+      );
+      // For "propri", a record they may not see arrives as a removal: a deal reassigned to a colleague disappears.
+      const visible = roleOf(user) === 'propri' ? visibleTo(user.employee_id, await ownership()) : null;
+      return json(200, {
+        seq: rows.length ? Number(rows[rows.length - 1].seq) : Math.max(since, 0),
+        epoch: await getMeta('epoch', ''),
+        changes: rows.map(r => {
+          const data = Number(r.deleted) ? null : (JSON.parse(r.data!) as Rec);
+          const hidden = data && ((visible && !visible(r.collection, data)) || (r.collection === 'messages' && !messageVisible(user.employee_id, data)));
+          return { collection: r.collection, id: r.id, data: hidden ? null : data, by: r.by };
+        }),
+      });
+    }
+    if (p === '/api/sync' && method === 'POST') {
+      const { collection, upserts = [], deletes = [] } = await readJson(req);
+      if (!COLLECTIONS.has(collection)) throw new HttpError(400, 'Raccolta sconosciuta.');
+      if (!Array.isArray(upserts) || !Array.isArray(deletes)) throw new HttpError(400, 'Formato non valido.');
+      for (const u of upserts) if (!u || typeof u !== 'object' || Array.isArray(u) || typeof u.id !== 'string' || !ID_RE.test(u.id)) throw new HttpError(400, 'Record non valido.');
+      for (const d of deletes) if (typeof d !== 'string' || !ID_RE.test(d)) throw new HttpError(400, 'Identificativo non valido.');
+      const role = roleOf(user);
+      const current = async (id: string) => {
+        const r = await db.get<{ data: string }>('SELECT data FROM records WHERE collection = ? AND id = ? AND deleted = 0', [collection, id]);
+        return r ? (JSON.parse(r.data) as Rec) : null;
+      };
+      if (collection === 'messages') {
+        // Everyone may chat, read-only users too, but only as themselves and only with their own messages.
+        const own = async (id: string) => {
+          const r = await current(id);
+          return !r || r.from === user.employee_id;
+        };
+        for (const u of upserts as Rec[]) {
+          if (u.from !== user.employee_id || !(await own(u.id)) || typeof u.text !== 'string' || typeof u.to !== 'string') throw new HttpError(403, 'Puoi scrivere solo messaggi tuoi.');
+        }
+        for (const id of deletes as string[]) if (!(await own(id))) throw new HttpError(403, 'Puoi eliminare solo i tuoi messaggi.');
+      } else if (role === 'lettura') throw new HttpError(403, 'Il tuo accesso è in sola lettura.');
+      if (ADMIN_ONLY.has(collection) && role !== 'admin') throw new HttpError(403, 'Solo un amministratore può cambiare pipeline, regole, campi, elenchi e impostazioni.');
+      if (role === 'propri') {
+        const owner = await ownership();
+        const emp = user.employee_id;
+        // A record may be written only if it stays theirs and, when it hangs off a deal or lead, that one is theirs (or not saved yet).
+        const mine = (d: Rec) => {
+          if (collection === 'deals' || collection === 'leads') return d.ownerId === emp;
+          const parent = parentOf(collection, d);
+          return parent === null || !owner.has(parent) || owner.get(parent) === emp;
+        };
+        for (const u of upserts as Rec[]) {
+          const before = await current(u.id);
+          if (!mine(u) || (before && !mine(before))) throw new HttpError(403, 'Puoi modificare solo gli affari e i lead di cui sei responsabile.');
+        }
+        for (const id of deletes as string[]) {
+          const before = await current(id);
+          if (before && !mine(before)) throw new HttpError(403, 'Puoi eliminare solo gli affari e i lead di cui sei responsabile.');
+        }
+      }
+      const log = !UNLOGGED.has(collection);
+      await db.tx(async d => {
+        const before = async (id: string) => (await d.get<{ data: string }>('SELECT data FROM records WHERE collection = ? AND id = ? AND deleted = 0', [collection, id]))?.data;
+        for (const u of upserts) {
+          const old = log ? await before(u.id) : undefined;
+          await writeRecord(d, collection, u.id, u, clientId);
+          if (log && old !== JSON.stringify(u)) await audit(user.username, old ? 'modifica' : 'crea', collection, u.id, labelOf(u), d);
+        }
+        for (const x of deletes) {
+          const old = log ? await before(x) : undefined;
+          await deleteRecord(d, collection, x, clientId);
+          if (old) await audit(user.username, 'elimina', collection, x, labelOf(JSON.parse(old)), d);
+        }
+      });
+      return json(200, { seq: Number(await getMeta('seq', '0')) });
+    }
+    if ((p === '/api/quote-number' || p === '/api/invoice-number') && method === 'POST') {
+      // Numbers come from the server so two people never issue the same one.
+      if (roleOf(user) === 'lettura') throw new HttpError(403, 'Il tuo accesso è in sola lettura.');
+      const kind = p === '/api/quote-number' ? 'quote' : 'invoice';
+      const year = new Date().getFullYear();
+      const n = await bump(`${kind}-${year}`);
+      // Quotes "2026-001", invoices "1/2026" as usual in Italy.
+      return json(200, { number: kind === 'quote' ? `${year}-${String(n).padStart(3, '0')}` : `${n}/${year}` });
+    }
+
+    const fileMatch = /^\/api\/files\/([A-Za-z0-9_-]{1,64})$/.exec(p);
+    if (fileMatch) {
+      const id = fileMatch[1];
+      if ((method === 'PUT' || method === 'DELETE') && roleOf(user) === 'lettura') throw new HttpError(403, 'Il tuo accesso è in sola lettura.');
+      if (method === 'PUT') {
+        const body = await readBody(req, maxFile);
+        const type = (req.headers.get('content-type') ?? 'application/octet-stream').slice(0, 120);
+        await files.put(id, body);
+        await db.run('INSERT INTO files (id, type, size) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET type = excluded.type, size = excluded.size', [id, type, body.length]);
+        return json(200, { ok: true });
+      }
+      if (method === 'DELETE') {
+        await files.delete(id);
+        await db.run('DELETE FROM files WHERE id = ?', [id]);
+        return json(200, { ok: true });
+      }
+      if (method === 'GET') {
+        const meta = await db.get<{ type: string }>('SELECT type FROM files WHERE id = ?', [id]);
+        const body = meta && (await files.get(id));
+        if (!meta || !body) throw new HttpError(404, 'File non trovato.');
+        // Files uploaded by colleagues must not run as pages of this site: active types download, the rest is sandboxed.
+        const active = /html|svg|xml|javascript/i.test(meta.type);
+        const name = (url.searchParams.get('name') ?? id).replace(/[\r\n"]/g, '');
+        return new Response(body as Uint8Array<ArrayBuffer>, {
+          headers: {
+            ...SECURITY_HEADERS,
+            'Content-Type': active ? 'application/octet-stream' : meta.type,
+            'Content-Disposition': `${active || url.searchParams.has('download') ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(name)}`,
+            'Content-Security-Policy': 'sandbox',
+            'Cache-Control': 'private, max-age=0',
+          },
+        });
+      }
+    }
+
+    // ---- Administration ----
+    if (p.startsWith('/api/admin/') && !Number(user.admin)) throw new HttpError(403, 'Serve un account amministratore.');
+    if (p === '/api/admin/users' && method === 'GET') {
+      return json(200, (await db.all<User>('SELECT id, username, employee_id, admin, role FROM users ORDER BY username')).map(publicUser));
+    }
+    if (p === '/api/admin/users' && method === 'POST') {
+      const body = await readJson(req);
+      const { username, password, employeeId } = body;
+      const role: Role = ROLES.includes(body.role) ? body.role : body.admin ? 'admin' : 'completo';
+      if (!validUsername(username) || !validPassword(password) || typeof employeeId !== 'string' || !ID_RE.test(employeeId)) {
+        throw new HttpError(400, 'Nome utente (3-40 caratteri, senza spazi), dipendente e password (almeno 8 caratteri) sono obbligatori.');
+      }
+      if (await db.get('SELECT 1 AS x FROM users WHERE lower(username) = lower(?)', [username])) throw new HttpError(409, 'Esiste già un utente con questo nome.');
+      try {
+        await db.run('INSERT INTO users (id, username, pass, employee_id, admin, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [
+          randomUUID(), username, hashPassword(password), employeeId, role === 'admin' ? 1 : 0, role, Date.now(),
+        ]);
+      } catch {
+        throw new HttpError(409, 'Esiste già un utente con questo nome.');
+      }
+      await audit(user.username, 'utente creato', 'users', '', `${username} (${role})`);
+      return json(200, { ok: true });
+    }
+    const userMatch = /^\/api\/admin\/users\/([\w-]{1,64})$/.exec(p);
+    if (userMatch && method === 'PATCH') {
+      const body = await readJson(req);
+      const { password } = body;
+      const role: Role | undefined = ROLES.includes(body.role) ? body.role : body.admin === undefined ? undefined : body.admin ? 'admin' : 'completo';
+      if (password !== undefined) {
+        if (!validPassword(password)) throw new HttpError(400, 'La password deve avere almeno 8 caratteri.');
+        await db.run('UPDATE users SET pass = ? WHERE id = ?', [hashPassword(password), userMatch[1]]);
+        await db.run('DELETE FROM sessions WHERE user_id = ?', [userMatch[1]]); // a reset logs that person out everywhere
+      }
+      if (role !== undefined) {
+        if (userMatch[1] === user.id && role !== 'admin') throw new HttpError(400, 'Non puoi togliere a te stesso i permessi di amministratore.');
+        await db.run('UPDATE users SET admin = ?, role = ? WHERE id = ?', [role === 'admin' ? 1 : 0, role, userMatch[1]]);
+      }
+      const who = (await db.get<{ username: string }>('SELECT username FROM users WHERE id = ?', [userMatch[1]]))?.username ?? userMatch[1];
+      await audit(user.username, 'utente modificato', 'users', '', [who, password !== undefined && 'nuova password', role].filter(Boolean).join(', '));
+      return json(200, { ok: true });
+    }
+    if (userMatch && method === 'DELETE') {
+      if (userMatch[1] === user.id) throw new HttpError(400, 'Non puoi eliminare il tuo account.');
+      const who = (await db.get<{ username: string }>('SELECT username FROM users WHERE id = ?', [userMatch[1]]))?.username ?? userMatch[1];
+      await db.run('DELETE FROM sessions WHERE user_id = ?', [userMatch[1]]);
+      await db.run('DELETE FROM users WHERE id = ?', [userMatch[1]]);
+      await audit(user.username, 'utente eliminato', 'users', '', who);
+      return json(200, { ok: true });
+    }
+    if (p === '/api/admin/marketing' && method === 'GET') {
+      const key = await getMeta('brevo-key', '');
+      if (!key) return json(200, { configured: false, senders: [] });
+      const { senders = [] } = await brevo(key, '/senders');
+      return json(200, { configured: true, senders: senders.filter((x: any) => x.active).map((x: any) => ({ name: x.name, email: x.email })) });
+    }
+    if (p === '/api/admin/marketing/key' && method === 'POST') {
+      const { key } = await readJson(req);
+      if (typeof key !== 'string' || key.length > 200) throw new HttpError(400, 'Chiave non valida.');
+      if (key.trim()) await brevo(key.trim(), '/account'); // refuse a wrong key now, not at the first campaign
+      await setMeta('brevo-key', key.trim());
+      return json(200, { ok: true });
+    }
+    if (p === '/api/admin/marketing/send' && method === 'POST') {
+      const key = await getMeta('brevo-key', '');
+      if (!key) throw new HttpError(400, 'Collega prima Brevo con la chiave API.');
+      const { name, subject, text, sender, recipients } = await readJson(req);
+      const str = (v: unknown, max: number): v is string => typeof v === 'string' && v.trim() !== '' && v.length <= max;
+      if (!str(name, 200) || !str(subject, 200) || !str(text, 50_000) || !str(sender?.name, 100) || !validEmail(sender?.email)) {
+        throw new HttpError(400, 'Nome, oggetto, testo e mittente sono obbligatori.');
+      }
+      const emails = [...new Set((Array.isArray(recipients) ? recipients : []).filter(validEmail).map((e: string) => e.toLowerCase()))];
+      if (!emails.length || emails.length > 5000) throw new HttpError(400, 'Servono da 1 a 5000 destinatari con un indirizzo email valido.');
+      // A new Brevo list per campaign: Brevo then skips anyone who unsubscribed and keeps the statistics.
+      const folders = (await brevo(key, '/contacts/folders?limit=1&offset=0')).folders ?? [];
+      const folderId = folders[0]?.id ?? (await brevo(key, '/contacts/folders', { name: 'CRM' })).id;
+      const list = await brevo(key, '/contacts/lists', { name: `${name.trim()} (${dateKey(new Date())})`, folderId });
+      for (let i = 0; i < emails.length; i += 10) {
+        await Promise.all(emails.slice(i, i + 10).map(email => brevo(key, '/contacts', { email, listIds: [list.id], updateEnabled: true })));
+      }
+      const campaign = await brevo(key, '/emailCampaigns', {
+        name: name.trim(), subject: subject.trim(), sender: { name: sender.name.trim(), email: sender.email.trim() },
+        htmlContent: campaignHtml(text), recipients: { listIds: [list.id] },
+      });
+      await brevo(key, `/emailCampaigns/${campaign.id}/sendNow`, {});
+      const id = randomUUID().replace(/-/g, '').slice(0, 16);
+      // 'server', not this tab's id, or this tab would skip it as its own echo
+      await db.tx(d => writeRecord(d, 'campaigns', id, { id, name: name.trim(), subject: subject.trim(), sentAt: Date.now(), by: user.employee_id, recipients: emails.length, brevoId: campaign.id }, 'server'));
+      return json(200, { ok: true, recipients: emails.length });
+    }
+    if (p === '/api/admin/backup' && method === 'GET') {
+      await audit(user.username, 'backup scaricato');
+      return new Response(await backupStream(), {
+        headers: { ...SECURITY_HEADERS, 'Content-Type': 'application/json', 'Content-Disposition': `attachment; filename="crm-backup-${dateKey(new Date())}.json"`, 'Cache-Control': 'no-store' },
+      });
+    }
+    if (p === '/api/admin/restore' && method === 'POST') {
+      let backup: Backup;
+      try {
+        backup = parseBackup(new TextDecoder().decode(await readBody(req, maxRestore)));
+      } catch (e) {
+        if (e instanceof HttpError) throw e;
+        throw new HttpError(400, (e as Error).message);
+      }
+      await restoreSafely(backup, clientId, user, 'da un file caricato');
+      return json(200, { ok: true });
+    }
+    if (p === '/api/admin/log' && method === 'GET') {
+      const before = Number(url.searchParams.get('before')) || Number.MAX_SAFE_INTEGER;
+      const q = `%${(url.searchParams.get('q') ?? '').trim().toLowerCase().slice(0, 100)}%`;
+      const rows = await db.all<{ at: number; username: string; action: string; collection: string; record_id: string; label: string }>(
+        `SELECT at, username, action, collection, record_id, label FROM audit WHERE at < ?
+         AND (lower(username) LIKE ? OR lower(action) LIKE ? OR lower(collection) LIKE ? OR lower(label) LIKE ?) ORDER BY at DESC LIMIT 200`,
+        [before, q, q, q, q],
+      );
+      return json(200, rows.map(r => ({ at: Number(r.at), user: r.username, action: r.action, collection: r.collection, id: r.record_id, label: r.label })));
+    }
+    if (p === '/api/admin/backups' && method === 'GET') {
+      return json(200, (await backups.list()).filter(b => BACKUP_NAME_RE.test(b.name)).sort((a, b) => stamp(b.name).localeCompare(stamp(a.name))));
+    }
+    if (p === '/api/admin/backups' && method === 'POST') {
+      const name = await snapshot('manuale');
+      await audit(user.username, 'copia creata', '', '', name);
+      return json(200, { name });
+    }
+    const copyMatch = /^\/api\/admin\/backups\/([\w.-]{1,80})(\/restore)?$/.exec(p);
+    if (copyMatch && BACKUP_NAME_RE.test(copyMatch[1])) {
+      const name = copyMatch[1];
+      if (!copyMatch[2] && method === 'GET') {
+        const body = await backups.get(name);
+        if (!body) throw new HttpError(404, 'Copia non trovata.');
+        await audit(user.username, 'backup scaricato', '', '', name);
+        return new Response(body as Uint8Array<ArrayBuffer>, {
+          headers: { ...SECURITY_HEADERS, 'Content-Type': 'application/json', 'Content-Disposition': `attachment; filename="crm-${name}"`, 'Cache-Control': 'no-store' },
+        });
+      }
+      if (copyMatch[2] && method === 'POST') {
+        const body = await backups.get(name);
+        if (!body) throw new HttpError(404, 'Copia non trovata.');
+        await restoreSafely(parseBackup(new TextDecoder().decode(body)), clientId, user, `dalla copia ${name}`);
+        return json(200, { ok: true });
+      }
+    }
+    throw new HttpError(404, 'Indirizzo sconosciuto.');
+  }
+
+  /** The API entry point: any error becomes a JSON answer with an Italian message. */
+  const handler = async (req: Request, info: ClientInfo): Promise<Response> => {
+    try {
+      return await api(req, info);
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      if (status === 500) console.error(e);
+      return json(status, { error: e instanceof HttpError ? e.message : 'Errore del server.' });
+    }
+  };
+  return Object.assign(handler, { daily });
+}

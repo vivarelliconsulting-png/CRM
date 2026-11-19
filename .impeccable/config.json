@@ -1,0 +1,14 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "overused-font",
+        "value": "arial",
+        "createdAt": "2026-11-06T17:37:25.473Z",
+        "reason": "Claude: Arial is the email-safe fallback in campaignHtml (src/crm.ts), marketing email HTML where web fonts are unreliable; pre-existing code, not app UI"
+      }
+    ]
+  }
+}

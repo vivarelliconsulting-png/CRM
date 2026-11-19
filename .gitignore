@@ -1,0 +1,11 @@
+node_modules
+dist
+data
+
+# Local Netlify folder
+.netlify
+
+# Dati e documenti locali
+*.xlsx
+*.docx
+.impeccable/hook.cache.json

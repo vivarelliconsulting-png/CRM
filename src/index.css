@@ -1,0 +1,95 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: 'Open Sans', 'Helvetica Neue', Arial, sans-serif;
+  --font-display: 'Cormorant Garamond', Garamond, Georgia, serif; /* brand name only */
+  /* text and lines inside white panels */
+  --color-ink: #333333;
+  --color-ink-2: #525c69;
+  --color-muted: #6a737f;
+  --color-line: #dfe3e8;
+  --color-paper: #f2f5f7;
+  --color-surface: #ffffff;
+  --color-link: #2067b0;
+  --color-go: #1a8442;
+  --color-late: #c9301c;
+  --color-today: #8a5a00;
+  /* text on the coloured stage headers */
+  --color-on-stage: #1d2533;
+}
+
+@layer base {
+  /* Own gradient wallpaper in the original's violet-blue tones (no image from the original). */
+  :root {
+    --wallpaper:
+      radial-gradient(55% 70% at 78% 58%, rgb(64 170 255 / 0.55), transparent 62%),
+      radial-gradient(40% 50% at 92% 22%, rgb(120 210 255 / 0.35), transparent 60%),
+      radial-gradient(50% 60% at 12% 95%, rgb(160 90 255 / 0.45), transparent 60%),
+      linear-gradient(135deg, #43319f 0%, #2d2386 45%, #1e2b8f 100%);
+  }
+  body {
+    color: var(--color-ink);
+    background-color: #2e2390;
+    background-image: var(--wallpaper);
+    background-attachment: fixed;
+    -webkit-font-smoothing: antialiased;
+  }
+  :focus-visible {
+    outline: 2px solid #2fc6f6;
+    outline-offset: 2px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+  }
+}
+
+/* Printing a quote: only the quote sheet goes on paper. */
+@media print {
+  body:has(.print-root) > #root,
+  .no-print { display: none !important; }
+  body { background: #fff !important; }
+  @page { size: A4; margin: 14mm; }
+}
+
+@layer components {
+  /* Translucent chrome over the wallpaper: bars, toolbars, column totals. */
+  .glass {
+    background: rgb(255 255 255 / 0.16);
+    border: 1px solid rgb(255 255 255 / 0.2);
+    color: #fff;
+    backdrop-filter: blur(8px);
+  }
+  .glass-hover:hover { background: rgb(255 255 255 / 0.26); }
+  .glass-on { background: rgb(255 255 255 / 0.34); }
+
+  /* Side panel sliding in from the right over the page (Bitrix24's employee card). */
+  .side-panel {
+    background-color: #2e2390;
+    background-image: var(--wallpaper);
+    animation: side-panel-in 0.25s ease-out;
+  }
+  @keyframes side-panel-in {
+    from { transform: translateX(100%); }
+  }
+
+  /* Raised, glossy tile behind a left-rail icon; --tile is the area's colour. */
+  .icon-3d {
+    width: 40px;
+    height: 40px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 12px;
+    background: linear-gradient(180deg, color-mix(in srgb, var(--tile, #64748b) 55%, #fff) 0%, var(--tile, #64748b) 55%, color-mix(in srgb, var(--tile, #64748b) 75%, #000) 100%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.55), inset 0 -2px 0 rgb(0 0 0 / 0.18), 0 3px 6px rgb(0 0 0 / 0.35);
+  }
+  .icon-3d svg { filter: drop-shadow(0 1px 1px rgb(0 0 0 / 0.35)); }
+
+  /* Arrow-shaped stage header. */
+  .stage-head {
+    clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 50%, calc(100% - 12px) 100%, 0 100%);
+    border-radius: 4px 0 0 4px;
+    color: var(--color-on-stage);
+  }
+}

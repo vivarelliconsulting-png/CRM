@@ -1,0 +1,261 @@
+// End-to-end check of the server API on a throwaway data folder:  npm run test:server
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { createCrmServer, hashPassword, verifyPassword } from './app.ts';
+
+assert.ok(verifyPassword('segreta123', hashPassword('segreta123')));
+assert.ok(!verifyPassword('sbagliata', hashPassword('segreta123')));
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crm-test-'));
+const staticDir = path.join(dir, 'dist');
+fs.mkdirSync(staticDir);
+fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html>APP');
+fs.writeFileSync(path.join(dir, 'secret.txt'), 'SEGRETO');
+const { server } = createCrmServer({ dataDir: path.join(dir, 'data'), staticDir });
+await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+type Opts = { method?: string; body?: unknown; raw?: BodyInit; type?: string; cookie?: string; csrf?: boolean; client?: string };
+async function call(p: string, o: Opts = {}) {
+  const headers: Record<string, string> = {};
+  if (o.csrf !== false) headers['X-Requested-With'] = 'crm';
+  if (o.cookie) headers.Cookie = o.cookie;
+  if (o.client) headers['X-Client-Id'] = o.client;
+  if (o.body !== undefined) headers['Content-Type'] = 'application/json';
+  if (o.type) headers['Content-Type'] = o.type;
+  const res = await fetch(base + p, { method: o.method ?? 'GET', headers, body: o.raw ?? (o.body !== undefined ? JSON.stringify(o.body) : undefined) });
+  const cookie = res.headers.get('set-cookie')?.split(';')[0];
+  const text = await res.text();
+  let json: any = null;
+  try { json = JSON.parse(text); } catch { /* not JSON */ }
+  return { status: res.status, json, text, cookie, headers: res.headers };
+}
+
+try {
+  // First run: setup needed; everything else needs a login; mutating calls need the CSRF header.
+  assert.deepEqual((await call('/api/setup')).json, { needed: true, local: true });
+  assert.equal((await call('/api/data')).status, 401);
+  assert.equal((await call('/api/sync', { method: 'POST', body: {}, csrf: false })).status, 403);
+  assert.equal((await call('/api/setup', { method: 'POST', body: { username: 'admin', password: 'corta', name: 'Luca' } })).status, 400);
+  const setup = await call('/api/setup', { method: 'POST', body: { username: 'admin', password: 'password-lunga', name: 'Luca Vivarelli' } });
+  assert.equal(setup.status, 200);
+  const admin = setup.cookie!;
+  assert.match(admin, /^crm_session=/);
+  assert.equal((await call('/api/setup', { method: 'POST', body: { username: 'secondo', password: 'password-lunga', name: 'X' } })).status, 409);
+
+  const me = (await call('/api/me', { cookie: admin })).json;
+  assert.equal(me.admin, true);
+  const data0 = (await call('/api/data', { cookie: admin })).json;
+  assert.equal(data0.collections.employees[0].name, 'Luca Vivarelli');
+  assert.equal(data0.collections.employees[0].id, me.employeeId);
+
+  // Sync: writes show up in the change feed with the writer's client id; deletes become tombstones.
+  const deal = { id: 'd1', title: 'Sito', amount: 1500, clientId: '', ownerId: '', stageId: 'nuovo', createdAt: 1, outcome: 'aperto', items: [] };
+  assert.equal((await call('/api/sync', { method: 'POST', cookie: admin, client: 'tabA', body: { collection: 'deals', upserts: [deal] } })).status, 200);
+  let ch = (await call(`/api/changes?since=${data0.seq}`, { cookie: admin })).json;
+  assert.deepEqual(ch.changes.map((c: any) => [c.collection, c.id, c.data?.title, c.by]), [['deals', 'd1', 'Sito', 'tabA']]);
+  assert.equal((await call('/api/sync', { method: 'POST', cookie: admin, body: { collection: 'segreti', upserts: [] } })).status, 400);
+  assert.equal((await call('/api/sync', { method: 'POST', cookie: admin, body: { collection: 'deals', upserts: [{ id: '../x' }] } })).status, 400);
+  assert.equal((await call('/api/sync', { method: 'POST', cookie: admin, body: { collection: 'deals', upserts: [[1]] } })).status, 400);
+  await call('/api/sync', { method: 'POST', cookie: admin, body: { collection: 'deals', deletes: ['d1'] } });
+  ch = (await call(`/api/changes?since=${ch.seq}`, { cookie: admin })).json;
+  assert.deepEqual(ch.changes.map((c: any) => [c.id, c.data]), [['d1', null]]);
+  assert.equal((await call('/api/data', { cookie: admin })).json.collections.deals.length, 0);
+
+  // Quote numbers are unique and sequential.
+  const year = new Date().getFullYear();
+  assert.equal((await call('/api/quote-number', { method: 'POST', cookie: admin })).json.number, `${year}-001`);
+  assert.equal((await call('/api/quote-number', { method: 'POST', cookie: admin })).json.number, `${year}-002`);
+
+  // Files: round trip; HTML from a colleague downloads instead of running; ids cannot escape the folder.
+  assert.equal((await call('/api/files/f1', { method: 'PUT', cookie: admin, raw: 'ciao', type: 'text/plain' })).status, 200);
+  const got = await call('/api/files/f1?name=nota.txt', { cookie: admin });
+  assert.equal(got.text, 'ciao');
+  assert.equal(got.headers.get('content-security-policy'), 'sandbox');
+  await call('/api/files/h1', { method: 'PUT', cookie: admin, raw: '<script>alert(1)</script>', type: 'text/html' });
+  const html = await call('/api/files/h1', { cookie: admin });
+  assert.equal(html.headers.get('content-type'), 'application/octet-stream');
+  assert.match(html.headers.get('content-disposition')!, /^attachment/);
+  assert.equal((await call('/api/files/..%2Fcrm.sqlite', { cookie: admin })).status, 404);
+  assert.equal((await call('/api/files/f1')).status, 401);
+
+  // Users: admin creates one; that user logs in, cannot administer, and can change their password.
+  assert.equal((await call('/api/admin/users', { method: 'POST', cookie: admin, body: { username: 'sara', password: 'corta', employeeId: 'e2' } })).status, 400);
+  assert.equal((await call('/api/admin/users', { method: 'POST', cookie: admin, body: { username: 'sara', password: 'password-sara', employeeId: 'e2' } })).status, 200);
+  assert.equal((await call('/api/admin/users', { method: 'POST', cookie: admin, body: { username: 'SARA', password: 'password-sara', employeeId: 'e2' } })).status, 409);
+  const sara = (await call('/api/login', { method: 'POST', body: { username: 'sara', password: 'password-sara' } })).cookie!;
+  assert.equal((await call('/api/me', { cookie: sara })).json.admin, false);
+  assert.equal((await call('/api/admin/users', { cookie: sara })).status, 403);
+  assert.equal((await call('/api/admin/backup', { cookie: sara })).status, 403);
+  assert.equal((await call('/api/me/password', { method: 'POST', cookie: sara, body: { current: 'sbagliata', password: 'nuova-password' } })).status, 400);
+  assert.equal((await call('/api/me/password', { method: 'POST', cookie: sara, body: { current: 'password-sara', password: 'nuova-password' } })).status, 200);
+  assert.equal((await call('/api/login', { method: 'POST', body: { username: 'sara', password: 'nuova-password' } })).status, 200);
+
+  // Admin resets Sara's password: her sessions end.
+  const saraId = (await call('/api/admin/users', { cookie: admin })).json.find((u: any) => u.username === 'sara').id;
+  await call(`/api/admin/users/${saraId}`, { method: 'PATCH', cookie: admin, body: { password: 'reset-password' } });
+  assert.equal((await call('/api/me', { cookie: sara })).status, 401);
+  assert.equal((await call(`/api/admin/users/${me.id}`, { method: 'DELETE', cookie: admin })).status, 400);
+
+  // Roles. Seed: a deal and a lead owned by e3, a deal owned by someone else, things hanging off both.
+  assert.equal((await call('/api/me', { cookie: admin })).json.role, 'admin');
+  await call('/api/admin/users', { method: 'POST', cookie: admin, body: { username: 'piero', password: 'password-piero', employeeId: 'e3', role: 'propri' } });
+  await call('/api/admin/users', { method: 'POST', cookie: admin, body: { username: 'lino', password: 'password-lino', employeeId: 'e4', role: 'lettura' } });
+  const seed = (collection: string, upserts: unknown[]) => call('/api/sync', { method: 'POST', cookie: admin, body: { collection, upserts } });
+  await seed('deals', [{ id: 'mine', title: 'Suo', ownerId: 'e3' }, { id: 'other', title: 'Altrui', ownerId: 'e9' }]);
+  await seed('leads', [{ id: 'l-mine', ownerId: 'e3' }, { id: 'l-other', ownerId: 'e9' }]);
+  await seed('activities', [{ id: 'a-mine', dealId: 'mine' }, { id: 'a-other', dealId: 'other' }]);
+  await seed('timeline', [{ id: 't-other', ownerType: 'deal', ownerId: 'other' }, { id: 't-client', ownerType: 'client', ownerId: 'c1' }]);
+  await seed('invoices', [{ id: 'i-other', dealId: 'other' }, { id: 'i-free', dealId: '' }]);
+  await seed('clients', [{ id: 'c1', name: 'Visibile a tutti' }]);
+
+  const piero = (await call('/api/login', { method: 'POST', body: { username: 'piero', password: 'password-piero' } })).cookie!;
+  assert.equal((await call('/api/me', { cookie: piero })).json.role, 'propri');
+  const pv = (await call('/api/data', { cookie: piero })).json.collections;
+  assert.deepEqual(pv.deals.map((d: any) => d.id), ['mine']);
+  assert.deepEqual(pv.leads.map((d: any) => d.id), ['l-mine']);
+  assert.deepEqual(pv.activities.map((d: any) => d.id), ['a-mine']);
+  assert.deepEqual(pv.timeline.map((d: any) => d.id), ['t-client']);
+  assert.deepEqual(pv.invoices.map((d: any) => d.id), ['i-free']);
+  assert.ok(pv.clients.some((c: any) => c.id === 'c1'), 'contacts stay visible');
+  const syncAs = (cookie: string, collection: string, body: object) => call('/api/sync', { method: 'POST', cookie, body: { collection, ...body } });
+  assert.equal((await syncAs(piero, 'deals', { upserts: [{ id: 'mine', title: 'Rinominato', ownerId: 'e3' }] })).status, 200);
+  assert.equal((await syncAs(piero, 'deals', { upserts: [{ id: 'nuovo-suo', title: 'Nuovo', ownerId: 'e3' }] })).status, 200);
+  assert.equal((await syncAs(piero, 'deals', { upserts: [{ id: 'other', title: 'Rubato', ownerId: 'e3' }] })).status, 403, 'cannot take over a colleague deal');
+  assert.equal((await syncAs(piero, 'deals', { upserts: [{ id: 'regalo', ownerId: 'e9' }] })).status, 403, 'cannot create deals for others');
+  assert.equal((await syncAs(piero, 'deals', { deletes: ['other'] })).status, 403);
+  assert.equal((await syncAs(piero, 'activities', { upserts: [{ id: 'a-x', dealId: 'other' }] })).status, 403);
+  assert.equal((await syncAs(piero, 'activities', { upserts: [{ id: 'a-y', dealId: 'mine' }] })).status, 200);
+  assert.equal((await syncAs(piero, 'activities', { upserts: [{ id: 'a-z', dealId: 'not-saved-yet' }] })).status, 200, 'deal pushed later is fine');
+  assert.equal((await syncAs(piero, 'timeline', { upserts: [{ id: 't-x', ownerType: 'deal', ownerId: 'other' }] })).status, 403);
+  assert.equal((await syncAs(piero, 'clients', { upserts: [{ id: 'c2', name: 'Nuovo contatto' }] })).status, 200);
+  assert.equal((await syncAs(piero, 'pipelines', { upserts: [{ id: 'all', value: [] }] })).status, 403, 'configuration is for admins');
+  // A deal reassigned away from Piero reaches him as a removal.
+  const before = (await call('/api/changes?since=0', { cookie: piero })).json.seq;
+  await seed('deals', [{ id: 'mine', title: 'Suo', ownerId: 'e9' }]);
+  const gone = (await call(`/api/changes?since=${before}`, { cookie: piero })).json.changes;
+  assert.deepEqual(gone.map((c: any) => [c.id, c.data]), [['mine', null]]);
+  assert.ok(!JSON.stringify((await call('/api/changes?since=0', { cookie: piero })).json).includes('Altrui'), 'nothing of others leaks through changes');
+
+  const lino = (await call('/api/login', { method: 'POST', body: { username: 'lino', password: 'password-lino' } })).cookie!;
+  assert.ok((await call('/api/data', { cookie: lino })).json.collections.deals.length >= 3, 'read-only sees everything');
+  assert.equal((await syncAs(lino, 'clients', { upserts: [{ id: 'c3', name: 'x' }] })).status, 403);
+  assert.equal((await call('/api/quote-number', { method: 'POST', cookie: lino })).status, 403);
+  assert.equal((await call('/api/files/zz', { method: 'PUT', cookie: lino, raw: 'x', type: 'text/plain' })).status, 403);
+  const saraFull = (await call('/api/login', { method: 'POST', body: { username: 'sara', password: 'reset-password' } })).cookie!;
+  assert.equal((await syncAs(saraFull, 'settings', { upserts: [{ id: 'all', value: {} }] })).status, 403, 'full access is not admin');
+  assert.equal((await syncAs(saraFull, 'deals', { upserts: [{ id: 'other', title: 'Altrui', ownerId: 'e9' }] })).status, 200, 'full access edits any deal');
+  assert.equal((await call('/api/invoice-number', { method: 'POST', cookie: admin })).json.number, `1/${year}`);
+  assert.equal((await call('/api/invoice-number', { method: 'POST', cookie: admin })).json.number, `2/${year}`);
+  const linoId = (await call('/api/admin/users', { cookie: admin })).json.find((u: any) => u.username === 'lino').id;
+  await call(`/api/admin/users/${linoId}`, { method: 'PATCH', cookie: admin, body: { role: 'completo' } });
+  assert.equal((await call('/api/me', { cookie: lino })).json.role, 'completo');
+
+  // Messenger: general channel for all, direct messages only for the two people; nobody writes as someone else.
+  const adminEmp = me.employeeId;
+  const msg = (id: string, from: string, to: string) => ({ id, from, to, text: `testo ${id}`, createdAt: 1 });
+  assert.equal((await syncAs(admin, 'messages', { upserts: [msg('m-all', adminEmp, 'tutti'), msg('m-dm', adminEmp, 'e3')] })).status, 200);
+  assert.equal((await syncAs(admin, 'messages', { upserts: [msg('m-fake', 'e3', 'tutti')] })).status, 403, 'cannot write as a colleague');
+  assert.equal((await syncAs(lino, 'messages', { upserts: [msg('m-lino', 'e4', adminEmp)] })).status, 200, 'read-only users can chat');
+  assert.deepEqual((await call('/api/data', { cookie: piero })).json.collections.messages.map((m: any) => m.id).sort(), ['m-all', 'm-dm']);
+  assert.deepEqual((await call('/api/data', { cookie: saraFull })).json.collections.messages.map((m: any) => m.id), ['m-all'], 'others do not see direct messages');
+  assert.ok(!JSON.stringify((await call('/api/changes?since=0', { cookie: saraFull })).json).includes('testo m-dm'), 'nor through changes');
+  assert.equal((await syncAs(piero, 'messages', { upserts: [{ ...msg('m-dm', 'e3', 'e3'), text: 'cambiato' }] })).status, 403, 'cannot rewrite a message of someone else');
+  assert.equal((await syncAs(piero, 'messages', { deletes: ['m-dm'] })).status, 403);
+  assert.equal((await syncAs(admin, 'messages', { deletes: ['m-dm'] })).status, 200);
+
+  // Marketing through a fake Brevo: admin only, key checked, one list per campaign, campaign recorded.
+  const brevoCalls: string[] = [];
+  const fake = http.createServer(async (req, res) => {
+    let body = '';
+    for await (const c of req) body += c;
+    brevoCalls.push(`${req.method} ${req.url} ${body}`);
+    const ok = (o: unknown) => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(o));
+    if (req.headers['api-key'] !== 'chiave-buona') return res.writeHead(401).end(JSON.stringify({ message: 'Key not found' }));
+    if (req.url === '/account') return ok({ email: 'x' });
+    if (req.url === '/senders') return ok({ senders: [{ name: 'Studio', email: 'info@studio.it', active: true }, { name: 'Vecchio', email: 'old@studio.it', active: false }] });
+    if (req.url?.startsWith('/contacts/folders')) return ok({ folders: [{ id: 7 }] });
+    if (req.url === '/contacts/lists') return ok({ id: 42 });
+    if (req.url === '/contacts') return res.writeHead(204).end();
+    if (req.url === '/emailCampaigns') return ok({ id: 99 });
+    if (req.url === '/emailCampaigns/99/sendNow') return res.writeHead(204).end();
+    res.writeHead(404).end('{}');
+  });
+  await new Promise<void>(r => fake.listen(0, '127.0.0.1', r));
+  process.env.BREVO_API = `http://127.0.0.1:${(fake.address() as AddressInfo).port}`;
+  try {
+    assert.equal((await call('/api/admin/marketing', { cookie: saraFull })).status, 403);
+    assert.deepEqual((await call('/api/admin/marketing', { cookie: admin })).json, { configured: false, senders: [] });
+    assert.equal((await call('/api/admin/marketing/key', { method: 'POST', cookie: admin, body: { key: 'sbagliata' } })).status, 400);
+    assert.equal((await call('/api/admin/marketing/key', { method: 'POST', cookie: admin, body: { key: 'chiave-buona' } })).status, 200);
+    assert.deepEqual((await call('/api/admin/marketing', { cookie: admin })).json, { configured: true, senders: [{ name: 'Studio', email: 'info@studio.it' }] });
+    assert.ok(!JSON.stringify((await call('/api/data', { cookie: admin })).json).includes('chiave-buona'), 'the key never reaches browsers');
+    const campaign = { name: 'Novità', subject: 'Le novità di novembre', text: 'Ciao!', sender: { name: 'Studio', email: 'info@studio.it' } };
+    assert.equal((await call('/api/admin/marketing/send', { method: 'POST', cookie: admin, body: { ...campaign, recipients: [] } })).status, 400);
+    brevoCalls.length = 0;
+    const sent = await call('/api/admin/marketing/send', { method: 'POST', cookie: admin, body: { ...campaign, recipients: ['a@x.it', 'A@x.it', 'b@x.it', 'rotta'] } });
+    assert.deepEqual(sent.json, { ok: true, recipients: 2 });
+    assert.equal(brevoCalls.filter(c => c.startsWith('POST /contacts ')).length, 2, 'duplicates and invalid addresses dropped');
+    assert.ok(brevoCalls.some(c => c.startsWith('POST /emailCampaigns ') && c.includes('{{ unsubscribe }}') && c.includes('"listIds":[42]')));
+    assert.ok(brevoCalls.some(c => c.startsWith('POST /emailCampaigns/99/sendNow')));
+    const logged = (await call('/api/data', { cookie: saraFull })).json.collections.campaigns;
+    assert.deepEqual(logged.map((c: any) => [c.name, c.recipients, c.by]), [['Novità', 2, adminEmp]]);
+    assert.equal((await syncAs(saraFull, 'campaigns', { upserts: [{ id: 'x' }] })).status, 403, 'campaign log is not editable by others');
+  } finally {
+    await new Promise(r => fake.close(r));
+    delete process.env.BREVO_API;
+  }
+
+  // Backup, then restore an old-format browser backup: data is converted and every client is told to reload.
+  const backup = (await call('/api/admin/backup', { cookie: admin })).json;
+  assert.equal(backup.app, 'crm-affari');
+  assert.equal(backup.files.length, 2);
+  const epochBefore = (await call('/api/changes?since=0', { cookie: admin })).json.epoch;
+  const old = {
+    ...backup,
+    data: {
+      'affari.deals': JSON.stringify([{ id: 'v1', title: 'Vecchio', amount: 1, stageId: 'nuovo', createdAt: 1, client: 'Bar Centrale', phone: '055' }]),
+      'affari.tasks': JSON.stringify([{ id: 't1', projectId: 'p', title: 'T', status: 'da-fare', due: '', assignee: 'Sara Neri', createdAt: 1 }]),
+      'affari.stages': JSON.stringify([{ id: 'nuovo', name: 'Nuovo', color: '#7b8fa6' }]),
+      'affari.settings': JSON.stringify({ meId: 'x', companyName: 'Studio' }),
+      'affari.view': '"affari"',
+    },
+    files: [{ id: 'f9', type: 'text/plain', data: Buffer.from('dal backup').toString('base64') }],
+  };
+  assert.equal((await call('/api/admin/restore', { method: 'POST', cookie: admin, raw: '{"app":"altro"}' })).status, 400);
+  assert.equal((await call('/api/admin/restore', { method: 'POST', cookie: admin, raw: JSON.stringify(old) })).status, 200);
+  const after = (await call('/api/data', { cookie: admin })).json;
+  assert.notEqual(after.epoch, epochBefore);
+  assert.equal(after.collections.clients[0].name, 'Bar Centrale');
+  assert.equal(after.collections.deals[0].clientId, after.collections.clients[0].id);
+  assert.equal(after.collections.employees[0].name, 'Sara Neri');
+  assert.equal(after.collections.stages[0].value[0].color, '#39a8ef');
+  assert.deepEqual(after.collections.settings[0].value, { companyName: 'Studio' });
+  assert.equal((await call('/api/files/f9', { cookie: admin })).text, 'dal backup');
+  assert.equal((await call('/api/files/f1', { cookie: admin })).status, 404);
+  assert.ok(fs.readdirSync(path.join(dir, 'data', 'backups')).some(n => n.endsWith('.sqlite')), 'a copy was taken before restoring');
+  const copies = (await call('/api/admin/backups', { cookie: admin })).json;
+  assert.ok(copies.some((c: any) => c.name.startsWith('prima-del-ripristino-')), 'and a JSON copy the page can restore');
+  assert.ok((await call(`/api/admin/backups/${copies[0].name}`, { cookie: admin })).json.app === 'crm-affari');
+  assert.ok((await call('/api/admin/log?q=ripristino', { cookie: admin })).json.length >= 1);
+
+  // Static files: the app is served, nothing outside it.
+  assert.equal((await call('/')).text, '<!doctype html>APP');
+  assert.equal((await call('/%2e%2e/secret.txt')).text, '<!doctype html>APP');
+  assert.equal((await call('/clienti')).text, '<!doctype html>APP');
+
+  // Logout ends the session; repeated wrong passwords are throttled.
+  await call('/api/logout', { method: 'POST', cookie: admin });
+  assert.equal((await call('/api/me', { cookie: admin })).status, 401);
+  for (let i = 0; i < 10; i++) assert.equal((await call('/api/login', { method: 'POST', body: { username: 'admin', password: 'no' } })).status, 401);
+  assert.equal((await call('/api/login', { method: 'POST', body: { username: 'admin', password: 'password-lunga' } })).status, 429);
+
+  console.log('server: all checks passed');
+} finally {
+  await new Promise(r => server.close(r));
+  fs.rmSync(dir, { recursive: true, force: true });
+}
