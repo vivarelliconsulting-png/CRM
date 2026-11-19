@@ -1,11 +1,9 @@
-import { useState } from 'react';
-import { ChevronLeft, ChevronRight } from 'lucide-react';
-import { glassBtn, pageHeader, pageTitle } from '../ui.tsx';
-import {
-  ACTIVITY_LABELS, dateKey, dueStatus, deadlineStatus, monthGrid, projectProgress,
-  type Activity, type Deal, type DueStatus, type Project, type Task,
-} from '../logic.ts';
-import { invoiceState, type Invoice } from '../billing.ts';
+import { useEffect, useState } from 'react';
+import { Bell, ChevronLeft, ChevronRight, X } from 'lucide-react';
+import { glassBtn, pageHeader, pageTitle, panel } from '../ui.tsx';
+import { dateKey, load, monthGrid, newId, save, type Activity, type Deal, type DueStatus, type Project, type Task } from '../logic.ts';
+import { type Invoice } from '../billing.ts';
+import { ALERT_OFFSETS, calendarEntries, entryOrder, offsetLabel, weekDays, type Alert, type CalEntry } from '../calendar.ts';
 
 interface Props {
   activities: Activity[];
@@ -19,18 +17,17 @@ interface Props {
   invoices: Invoice[];
   onOpenInvoice: (inv: Invoice) => void;
   embedded?: boolean; // inside another page (Affari › Calendario), which already has its own title
+  /** Reminders: left out where they can't be set (embedded, read-only access). */
+  alerts?: { list: Alert[]; meId: string; onChange: (next: Alert[]) => void };
 }
 
-/** One entry in a day: a deal activity, a task deadline or a project deadline. */
-interface CalItem {
-  id: string;
-  sort: string; // time for activities, "~" so all-day deadlines come last
-  status: DueStatus;
-  label: string;
-  sub: string;
-  aria: string;
-  onClick: () => void;
-}
+type Mode = 'giorno' | 'settimana' | 'mese';
+const MODES: [Mode, string][] = [['giorno', 'Giorno'], ['settimana', 'Settimana'], ['mese', 'Mese']];
+const STEP_LABEL: Record<Mode, [string, string]> = {
+  giorno: ['Giorno precedente', 'Giorno successivo'],
+  settimana: ['Settimana precedente', 'Settimana successiva'],
+  mese: ['Mese precedente', 'Mese successivo'],
+};
 
 const WEEKDAYS = ['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'];
 const CHIP: Record<DueStatus, string> = {
@@ -41,88 +38,151 @@ const CHIP: Record<DueStatus, string> = {
 };
 const STATUS_WORD: Record<DueStatus, string> = { overdue: 'in ritardo', today: 'oggi', future: '', done: 'fatto' };
 
-export function CalendarView({ activities, deals, tasks, projects, now, onOpenDeal, onOpenTask, onOpenProject, invoices, onOpenInvoice, embedded = false }: Props) {
-  const [month, setMonth] = useState({ y: now.getFullYear(), m: now.getMonth() });
+/** Notifications are asked for once, when someone sets their first reminder. */
+function askNotifications() {
+  if (typeof Notification !== 'undefined' && Notification.permission === 'default') void Notification.requestPermission();
+}
+
+export function CalendarView({ activities, deals, tasks, projects, now, onOpenDeal, onOpenTask, onOpenProject, invoices, onOpenInvoice, embedded = false, alerts }: Props) {
+  const [mode, setMode] = useState<Mode>(() => (embedded ? 'mese' : load<Mode>('affari.calVista', 'mese')));
+  useEffect(() => { if (!embedded) save('affari.calVista', mode); }, [mode, embedded]);
+  const [cursor, setCursor] = useState(() => new Date(now.getFullYear(), now.getMonth(), now.getDate()));
   const [showDone, setShowDone] = useState(false);
+
   const dealById = new Map(deals.map(d => [d.id, d]));
-  const projectById = new Map(projects.map(p => [p.id, p]));
-
-  const byDay = new Map<string, CalItem[]>();
-  const add = (day: string, item: CalItem) => {
-    if (!showDone && item.status === 'done') return;
-    byDay.set(day, [...(byDay.get(day) ?? []), item]);
+  const open = (e: CalEntry) => {
+    if (e.kind === 'activity') {
+      const a = activities.find(x => x.id === e.id);
+      const deal = a && dealById.get(a.dealId);
+      if (deal) onOpenDeal(deal, true);
+    } else if (e.kind === 'task') {
+      const t = tasks.find(x => x.id === e.id);
+      if (t) onOpenTask(t);
+    } else if (e.kind === 'project') onOpenProject(e.id);
+    else {
+      const inv = invoices.find(x => x.id === e.id);
+      if (inv) onOpenInvoice(inv);
+    }
   };
-  for (const a of activities) {
-    const deal = dealById.get(a.dealId);
-    if (!deal) continue;
-    const time = a.due.slice(11, 16);
-    const status = dueStatus(a, now);
-    add(a.due.slice(0, 10), {
-      id: a.id, sort: time, status, label: `${time} ${ACTIVITY_LABELS[a.type]}`, sub: deal.title,
-      aria: `${ACTIVITY_LABELS[a.type]} alle ${time}, ${deal.title}`, onClick: () => onOpenDeal(deal, true),
-    });
-  }
-  for (const t of tasks) {
-    const status = deadlineStatus(t.due, t.status === 'fatto', now);
-    if (!status) continue;
-    add(t.due, {
-      id: t.id, sort: '~1', status, label: `Incarico: ${t.title}`, sub: projectById.get(t.projectId)?.name ?? '',
-      aria: `Scadenza incarico ${t.title}`, onClick: () => onOpenTask(t),
-    });
-  }
-  for (const p of projects) {
-    const prog = projectProgress(tasks, p.id);
-    const status = deadlineStatus(p.deadline, prog.total > 0 && prog.done === prog.total, now);
-    if (!status) continue;
-    add(p.deadline, {
-      id: p.id, sort: '~0', status, label: 'Scadenza progetto', sub: p.name,
-      aria: `Scadenza del progetto ${p.name}`, onClick: () => onOpenProject(p.id),
-    });
-  }
-  // Issued invoices still to be collected, on their due date.
-  for (const inv of invoices) {
-    const st = invoiceState(inv, now);
-    if (inv.status !== 'emessa' || !inv.dueDate || (st.state === 'pagata' && !showDone)) continue;
-    const status: DueStatus = st.state === 'pagata' ? 'done' : st.state === 'scaduta' ? 'overdue' : inv.dueDate === dateKey(now) ? 'today' : 'future';
-    add(inv.dueDate, {
-      id: inv.id, sort: '~2', status, label: `Scade fattura ${inv.number}`, sub: `${st.due.toLocaleString('it-IT', { style: 'currency', currency: 'EUR' })} da incassare`,
-      aria: `Scadenza della fattura ${inv.number}`, onClick: () => onOpenInvoice(inv),
-    });
-  }
-  for (const list of byDay.values()) list.sort((a, b) => a.sort.localeCompare(b.sort));
 
-  const grid = monthGrid(month.y, month.m);
+  const byDay = new Map<string, CalEntry[]>();
+  for (const e of calendarEntries({ activities, deals, tasks, projects, invoices }, now)) {
+    if (!showDone && e.status === 'done') continue;
+    byDay.set(e.day, [...(byDay.get(e.day) ?? []), e]);
+  }
+  for (const list of byDay.values()) list.sort(entryOrder);
+
+  const myAlerts = alerts ? alerts.list.filter(a => a.ownerId === alerts.meId) : [];
+  const alertsOf = (key: string) => myAlerts.filter(a => a.key === key).sort((a, b) => a.offset - b.offset);
+  const addAlert = (key: string, offset: number) => {
+    if (!alerts) return;
+    askNotifications();
+    alerts.onChange([...alerts.list, { id: newId(), key, offset, ownerId: alerts.meId }]);
+  };
+  const removeAlert = (id: string) => alerts?.onChange(alerts.list.filter(a => a.id !== id));
+
   const today = dateKey(now);
-  const title = new Date(month.y, month.m, 1).toLocaleDateString('it-IT', { month: 'long', year: 'numeric' });
-  const shift = (n: number) => setMonth(({ y, m }) => ({ y: new Date(y, m + n, 1).getFullYear(), m: new Date(y, m + n, 1).getMonth() }));
-  const monthDays = grid.filter(d => d.getMonth() === month.m && byDay.has(dateKey(d)));
+  const week = weekDays(cursor);
+  const grid = monthGrid(cursor.getFullYear(), cursor.getMonth());
+  const title =
+    mode === 'giorno'
+      ? cursor.toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
+      : mode === 'settimana'
+        ? weekTitle(week[0], week[6])
+        : cursor.toLocaleDateString('it-IT', { month: 'long', year: 'numeric' });
+  const shift = (n: number) =>
+    setCursor(c =>
+      mode === 'giorno' ? new Date(c.getFullYear(), c.getMonth(), c.getDate() + n)
+      : mode === 'settimana' ? new Date(c.getFullYear(), c.getMonth(), c.getDate() + 7 * n)
+      : new Date(c.getFullYear(), c.getMonth() + n, 1),
+    );
+  const goToDay = (d: Date) => {
+    setCursor(d);
+    setMode('giorno');
+  };
 
-  const chip = (it: CalItem) => (
+  const chip = (e: CalEntry) => (
     <button
-      key={it.id}
-      onClick={it.onClick}
-      aria-label={`${it.aria}${STATUS_WORD[it.status] ? `, ${STATUS_WORD[it.status]}` : ''}`}
-      className={`w-full text-left text-sm leading-tight px-1.5 py-1 rounded bg-surface border-l-4 hover:bg-paper ${CHIP[it.status]}`}
+      key={e.key}
+      onClick={() => open(e)}
+      aria-label={`${e.aria}${STATUS_WORD[e.status] ? `, ${STATUS_WORD[e.status]}` : ''}${alertsOf(e.key).length ? ', con avviso' : ''}`}
+      className={`w-full text-left text-sm leading-tight px-1.5 py-1 rounded bg-surface border-l-4 hover:bg-paper ${CHIP[e.status]}`}
     >
-      <span className="block truncate">{it.label}</span>
-      <span className="block truncate font-normal text-ink-2">{it.sub}</span>
+      <span className="flex items-center gap-1">
+        <span className="truncate">{e.label}</span>
+        {alertsOf(e.key).length > 0 && <Bell className="w-3.5 h-3.5 shrink-0 text-ink-2" aria-hidden />}
+      </span>
+      <span className="block truncate font-normal text-ink-2">{e.sub}</span>
     </button>
   );
+
+  const dayNumber = (d: Date, inMonth = true) => {
+    const k = dateKey(d);
+    return (
+      <button
+        onClick={() => goToDay(d)}
+        aria-label={`Apri ${d.toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long' })}`}
+        className={`self-start text-sm tabular-nums w-7 h-7 rounded-full flex items-center justify-center hover:ring-2 hover:ring-[#2fc6f6] ${
+          k === today ? 'bg-[#2fc6f6] text-on-stage font-bold' : inMonth ? 'text-ink' : 'text-muted'
+        }`}
+      >
+        {d.getDate()}
+      </button>
+    );
+  };
+
+  /** Days listed one under the other: the month and week on phones. */
+  const agenda = (days: Date[], empty: string) => {
+    const withItems = days.filter(d => byDay.has(dateKey(d)));
+    return (
+      <div className="space-y-4">
+        {withItems.length === 0 && <p className="text-white/80">{empty}</p>}
+        {withItems.map(d => {
+          const k = dateKey(d);
+          return (
+            <section key={k} aria-label={d.toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long' })}>
+              <h3 className="mb-1.5">
+                <button onClick={() => goToDay(d)} className={`font-semibold capitalize text-white hover:underline ${k === today ? 'underline underline-offset-4' : ''}`}>
+                  {d.toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric' })}
+                  {k === today && ', oggi'}
+                </button>
+              </h3>
+              <div className="space-y-1.5">{byDay.get(k)!.map(chip)}</div>
+            </section>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const dayList = byDay.get(dateKey(cursor)) ?? [];
 
   return (
     <>
       <header className={embedded ? pageHeader.replace('pt-5', 'pt-0') : pageHeader}>
         {!embedded && <h1 className={pageTitle}>Calendario</h1>}
         <div className="flex items-center gap-1">
-          <button onClick={() => shift(-1)} className={`${glassBtn} w-10 justify-center px-0`} aria-label="Mese precedente">
+          <button onClick={() => shift(-1)} className={`${glassBtn} w-10 justify-center px-0`} aria-label={STEP_LABEL[mode][0]}>
             <ChevronLeft className="w-5 h-5" />
           </button>
-          <button onClick={() => setMonth({ y: now.getFullYear(), m: now.getMonth() })} className={glassBtn}>
+          <button onClick={() => setCursor(new Date(now.getFullYear(), now.getMonth(), now.getDate()))} className={glassBtn}>
             Oggi
           </button>
-          <button onClick={() => shift(1)} className={`${glassBtn} w-10 justify-center px-0`} aria-label="Mese successivo">
+          <button onClick={() => shift(1)} className={`${glassBtn} w-10 justify-center px-0`} aria-label={STEP_LABEL[mode][1]}>
             <ChevronRight className="w-5 h-5" />
           </button>
+        </div>
+        <div role="group" aria-label="Vista del calendario" className="glass rounded p-1 flex gap-1">
+          {MODES.map(([m, label]) => (
+            <button
+              key={m}
+              onClick={() => setMode(m)}
+              aria-pressed={mode === m}
+              className={`h-8 px-3 rounded font-semibold ${mode === m ? 'bg-white text-ink shadow-sm' : 'text-white hover:bg-white/15'}`}
+            >
+              {label}
+            </button>
+          ))}
         </div>
         <h2 className="text-xl font-semibold capitalize" aria-live="polite">{title}</h2>
         <label className="ml-auto flex items-center gap-2">
@@ -132,53 +192,100 @@ export function CalendarView({ activities, deals, tasks, projects, now, onOpenDe
       </header>
 
       <main className="flex-1 px-4 sm:px-6 pb-6">
-        {/* Month grid on wide screens */}
-        <div className="hidden md:grid grid-cols-7 rounded-md bg-line gap-px overflow-hidden shadow-[0_1px_2px_rgb(0_0_0/0.12)]">
-          {WEEKDAYS.map(d => (
-            <div key={d} className="bg-[#f6f7f4] px-2 py-1.5 text-sm font-semibold text-ink-2">{d}</div>
-          ))}
-          {grid.map(d => {
-            const k = dateKey(d);
-            const inMonth = d.getMonth() === month.m;
-            const list = byDay.get(k) ?? [];
-            return (
-              <div key={k} className={`min-h-28 p-1.5 flex flex-col gap-1 ${inMonth ? 'bg-surface' : 'bg-[#f6f7f4]'}`}>
-                <span
-                  className={`self-start text-sm tabular-nums w-7 h-7 rounded-full flex items-center justify-center ${
-                    k === today ? 'bg-[#2fc6f6] text-on-stage font-bold' : inMonth ? 'text-ink' : 'text-muted'
-                  }`}
-                >
-                  {d.getDate()}
-                </span>
-                {list.map(chip)}
+        {mode === 'mese' && (
+          <>
+            <div className="hidden md:grid grid-cols-7 rounded-md bg-line gap-px overflow-hidden shadow-[0_1px_2px_rgb(0_0_0/0.12)]">
+              {WEEKDAYS.map(d => (
+                <div key={d} className="bg-[#f6f7f4] px-2 py-1.5 text-sm font-semibold text-ink-2">{d}</div>
+              ))}
+              {grid.map(d => {
+                const k = dateKey(d);
+                const inMonth = d.getMonth() === cursor.getMonth();
+                return (
+                  <div key={k} className={`min-h-28 p-1.5 flex flex-col gap-1 ${inMonth ? 'bg-surface' : 'bg-[#f6f7f4]'}`}>
+                    {dayNumber(d, inMonth)}
+                    {(byDay.get(k) ?? []).map(chip)}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="md:hidden">{agenda(grid.filter(d => d.getMonth() === cursor.getMonth()), 'Nessuna attività in questo mese.')}</div>
+          </>
+        )}
+
+        {mode === 'settimana' && (
+          <>
+            <div className="hidden md:grid grid-cols-7 rounded-md bg-line gap-px overflow-hidden shadow-[0_1px_2px_rgb(0_0_0/0.12)]">
+              {week.map((d, i) => {
+                const k = dateKey(d);
+                return (
+                  <div key={k} className={`min-h-[60vh] flex flex-col ${k === today ? 'bg-[#eefaff]' : 'bg-surface'}`}>
+                    <div className="bg-[#f6f7f4] px-2 py-1.5 flex items-center gap-2 border-b border-line">
+                      <span className="text-sm font-semibold text-ink-2">{WEEKDAYS[i]}</span>
+                      {dayNumber(d)}
+                    </div>
+                    <div className="p-1.5 flex flex-col gap-1">{(byDay.get(k) ?? []).map(chip)}</div>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="md:hidden">{agenda(week, 'Nessuna attività in questa settimana.')}</div>
+          </>
+        )}
+
+        {mode === 'giorno' && (
+          <div className={`${panel} divide-y divide-line`}>
+            {dayList.length === 0 && <p className="p-8 text-center text-ink-2">Nessuna attività o scadenza in questo giorno.</p>}
+            {dayList.map(e => (
+              <div key={e.key} className="p-3 sm:p-4 flex flex-col sm:flex-row sm:items-start gap-3">
+                <span className="sm:w-28 shrink-0 text-sm font-semibold text-ink-2 tabular-nums">{e.time || 'Tutto il giorno'}</span>
+                <div className="flex-1 min-w-0">{chip(e)}</div>
+                {alerts && e.status !== 'done' && (
+                  <div className="sm:w-64 shrink-0 space-y-1.5">
+                    <ul className="flex flex-wrap gap-1.5" aria-label="Avvisi">
+                      {alertsOf(e.key).map(a => (
+                        <li key={a.id} className="inline-flex items-center gap-1 rounded-full bg-paper pl-2 pr-1 py-0.5 text-sm text-ink">
+                          <Bell className="w-3.5 h-3.5 text-ink-2" aria-hidden />
+                          {offsetLabel(a.offset)}
+                          <button onClick={() => removeAlert(a.id)} aria-label={`Togli l'avviso ${offsetLabel(a.offset)}`} className="p-0.5 rounded-full hover:bg-line">
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                    <select
+                      value=""
+                      onChange={ev => { if (ev.target.value !== '') addAlert(e.key, Number(ev.target.value)); }}
+                      aria-label={`Aggiungi un avviso per ${e.aria}`}
+                      className="w-full h-9 px-2 rounded border border-line bg-surface text-ink text-sm"
+                    >
+                      <option value="">+ Aggiungi avviso…</option>
+                      {ALERT_OFFSETS.filter(o => !alertsOf(e.key).some(a => a.offset === o.minutes)).map(o => (
+                        <option key={o.minutes} value={o.minutes}>{o.label}{o.minutes === 0 && !e.time ? ' (ore 9:00)' : ''}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
-            );
-          })}
-        </div>
+            ))}
+          </div>
+        )}
 
-        {/* Agenda on narrow screens */}
-        <div className="md:hidden space-y-4">
-          {monthDays.length === 0 && <p className="text-white/80">Nessuna attività in questo mese.</p>}
-          {monthDays.map(d => {
-            const k = dateKey(d);
-            return (
-              <section key={k} aria-label={d.toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long' })}>
-                <h3 className={`font-semibold capitalize mb-1.5 text-white ${k === today ? 'underline underline-offset-4' : ''}`}>
-                  {d.toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric' })}
-                  {k === today && ', oggi'}
-                </h3>
-                <div className="space-y-1.5">{byDay.get(k)!.map(chip)}</div>
-              </section>
-            );
-          })}
-        </div>
-
-        {byDay.size === 0 && (
+        {byDay.size === 0 && mode !== 'giorno' && (
           <p className="hidden md:block mt-4 text-white/85">
             Niente da mostrare in calendario: qui compaiono le attività degli affari e le scadenze di incarichi e progetti.
           </p>
         )}
+        {alerts && mode !== 'giorno' && (
+          <p className="mt-4 text-sm text-white/80">Per impostare un avviso su una scadenza, apri il giorno cliccando sul suo numero.</p>
+        )}
       </main>
     </>
   );
+}
+
+function weekTitle(first: Date, last: Date) {
+  const sameMonth = first.getMonth() === last.getMonth() && first.getFullYear() === last.getFullYear();
+  const start = first.toLocaleDateString('it-IT', sameMonth ? { day: 'numeric' } : first.getFullYear() === last.getFullYear() ? { day: 'numeric', month: 'long' } : { day: 'numeric', month: 'long', year: 'numeric' });
+  return `${start} – ${last.toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })}`;
 }

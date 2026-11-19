@@ -4,7 +4,7 @@ import { scryptSync, randomBytes, timingSafeEqual, createHash, randomUUID } from
 import { parseBackup, migrateDeals, migrateTasks, refreshStageColors, dateKey, type Backup, type Stage } from '../src/logic.ts';
 import { campaignHtml, validEmail } from '../src/crm.ts';
 
-export const ROW_COLLECTIONS = ['deals', 'clients', 'companies', 'leads', 'timeline', 'invoices', 'tasks', 'employees', 'activities', 'projects', 'products', 'docs', 'feed', 'kb', 'messages', 'campaigns', 'stock', 'resources', 'bookings', 'flows', 'templates', 'trash'];
+export const ROW_COLLECTIONS = ['deals', 'clients', 'companies', 'leads', 'timeline', 'invoices', 'tasks', 'employees', 'activities', 'projects', 'products', 'docs', 'feed', 'kb', 'messages', 'campaigns', 'stock', 'resources', 'bookings', 'flows', 'templates', 'trash', 'alerts'];
 /** Stored as one record (id "all") because order or shape matters as a whole. */
 export const WHOLE_COLLECTIONS = ['stages', 'pipelines', 'rules', 'settings', 'fields', 'lists'];
 /** Shared configuration: only administrators may change it. */
@@ -56,7 +56,7 @@ export const BACKUP_NAME_RE = /^(giornaliero|prima-del-ripristino|manuale)-[\d-]
 const KEEP: Record<string, number> = { giornaliero: 14, 'prima-del-ripristino': 5, manuale: 10 };
 const LOG_DAYS = 365;
 /** Not written to the log: they are logs themselves, or private (chat). */
-const UNLOGGED = new Set(['feed', 'timeline', 'messages']);
+const UNLOGGED = new Set(['feed', 'timeline', 'messages', 'alerts']);
 /** A readable name for a record in the log. */
 const labelOf = (d: Record<string, unknown> | null) =>
   String([d?.title, d?.name, d?.number, d?.subject].find(v => typeof v === 'string' && v.trim()) ?? '').slice(0, 120);
@@ -245,7 +245,7 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       deals: md.deals, clients: md.clients, tasks: mt.tasks, employees: mt.employees,
       activities: raw('activities') ?? [], projects: raw('projects') ?? [], products: raw('products') ?? [],
       docs: raw('docs') ?? [], feed: raw('feed') ?? [], kb: raw('kb') ?? [], messages: raw('messages') ?? [], campaigns: raw('campaigns') ?? [],
-      stock: raw('stock') ?? [], resources: raw('resources') ?? [], bookings: raw('bookings') ?? [], flows: raw('flows') ?? [], templates: raw('templates') ?? [], trash: raw('trash') ?? [],
+      stock: raw('stock') ?? [], resources: raw('resources') ?? [], bookings: raw('bookings') ?? [], flows: raw('flows') ?? [], templates: raw('templates') ?? [], trash: raw('trash') ?? [], alerts: raw('alerts') ?? [],
       companies: raw('companies') ?? [], leads: raw('leads') ?? [], timeline: raw('timeline') ?? [], invoices: raw('invoices') ?? [],
     };
     const settings = raw('settings');

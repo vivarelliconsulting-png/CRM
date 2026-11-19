@@ -8,6 +8,15 @@
         "value": "arial",
         "createdAt": "2026-11-06T17:37:25.473Z",
         "reason": "Claude: Arial is the email-safe fallback in campaignHtml (src/crm.ts), marketing email HTML where web fonts are unreliable; pre-existing code, not app UI"
+      },
+      {
+        "rule": "side-tab",
+        "value": "*",
+        "files": [
+          "src/App.tsx"
+        ],
+        "createdAt": "2026-11-19T11:50:06.823Z",
+        "reason": "Claude: alert banner reuses the project's existing status-coloured border-l-4 pattern from the calendar chips (src/views/CalendarView.tsx CHIP), so it stays consistent with the app"
       }
     ]
   }

@@ -95,7 +95,7 @@ export function BackupSection() {
 const WHAT: Record<string, string> = {
   deals: 'Affare', clients: 'Contatto', companies: 'Azienda', leads: 'Lead', invoices: 'Fattura', tasks: 'Incarico', employees: 'Dipendente',
   activities: 'Attività', projects: 'Progetto', products: 'Prodotto', docs: 'Documento', kb: 'Pagina', campaigns: 'Campagna', stock: 'Magazzino',
-  resources: 'Risorsa', bookings: 'Prenotazione', flows: 'Flusso', templates: 'Modello', trash: 'Cestino', users: 'Utente',
+  resources: 'Risorsa', bookings: 'Prenotazione', flows: 'Flusso', templates: 'Modello', trash: 'Cestino', alerts: 'Avviso', users: 'Utente',
   stages: 'Fasi', pipelines: 'Pipeline', rules: 'Regole', settings: 'Impostazioni', fields: 'Campi', lists: 'Elenchi',
 };
 

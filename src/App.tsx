@@ -1,5 +1,5 @@
 import { useEffect, useState, type CSSProperties } from 'react';
-import { Briefcase, ListChecks, CalendarDays, FolderOpen, Users, MessagesSquare, UserCog, LogOut, Settings as SettingsIcon } from 'lucide-react';
+import { Bell, X, Briefcase, ListChecks, CalendarDays, FolderOpen, Users, MessagesSquare, UserCog, LogOut, Settings as SettingsIcon } from 'lucide-react';
 import {
   DEFAULT_STAGES, DEFAULT_SETTINGS, TASK_COLUMNS, newId, blankClient, blankEmployee,
   load, save, addFeed, feedEvent, applyRules, WON_TRIGGER, formatEuro, dateKey, numberRecords, QUOTE_STATUS_LABELS,
@@ -7,7 +7,7 @@ import {
   type Employee, type Product, type Doc, type DocOwner, type Settings, type FeedEvent, type FeedLink, type Rule, type KbPage,
 } from './logic.ts';
 import { putFile, deleteFile, openFile, MAX_FILE_BYTES } from './docStore.ts';
-import { Avatar } from './ui.tsx';
+import { Avatar, panel } from './ui.tsx';
 import {
   pipelinesFromStages, allStages, pipelineOf, splitCompanies, nextRecurrence, convertLead, timelineEntry, describeDealChanges, describeTaskChanges,
   blankCompany, blankLead, companyIdFor, companyFromImport, parseAmount, importDate, projectFromImport, taskFromImport, quoteFromImport, squash, DEFAULT_PIPELINE_ID,
@@ -37,6 +37,7 @@ import { Feed } from './views/Feed.tsx';
 import { Knowledge } from './views/Knowledge.tsx';
 import { Deals } from './views/Deals.tsx';
 import { CalendarView } from './views/CalendarView.tsx';
+import { calendarEntries, dueAlerts, offsetLabel, type Alert } from './calendar.ts';
 import { Quotes } from './views/Quotes.tsx';
 import { Analytics } from './views/Analytics.tsx';
 import { Projects } from './views/Projects.tsx';
@@ -100,6 +101,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
   const [trash, setTrash] = useSyncedRows<TrashItem>('trash', rows('trash'));
   const [resources, setResources] = useSyncedRows<Resource>('resources', rows('resources'));
   const [bookings, setBookings] = useSyncedRows<Booking>('bookings', rows('bookings'));
+  const [alerts, setAlerts] = useSyncedRows<Alert>('alerts', rows('alerts'));
   // When each chat was last read on this computer.
   const [lastRead, setLastRead] = useState<Record<string, number>>(() => load('affari.chatLetti', {}));
   useEffect(() => save('affari.chatLetti', lastRead), [lastRead]);
@@ -408,6 +410,39 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
     closeDialogs();
     setInvoiceEdit({ item: inv, isNew: false });
   };
+  // ---- Calendar reminders ----
+  const calEntries = calendarEntries({ activities, deals, tasks: workTasks, projects: workProjects, invoices }, now);
+  const ringing = dueAlerts(alerts, calEntries, meId, now);
+  // A reminder that just went off also pops up as a browser notification, once.
+  useEffect(() => {
+    const fresh = ringing.filter(r => !r.alert.firedAt);
+    if (!fresh.length || user.role === 'lettura') return;
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      for (const { alert, entry } of fresh) new Notification(entry.label, { body: `${entry.sub ? `${entry.sub} · ` : ''}${offsetLabel(alert.offset)}`, tag: alert.id });
+    }
+    const ids = new Set(fresh.map(r => r.alert.id));
+    const at = Date.now();
+    setAlerts(prev => prev.map(a => (ids.has(a.id) ? { ...a, firedAt: at } : a)));
+  }, [ringing.map(r => r.alert.id).join()]); // eslint-disable-line react-hooks/exhaustive-deps
+  const openEntry = (kind: string, id: string) => {
+    if (kind === 'activity') {
+      const a = activities.find(x => x.id === id);
+      const d = a && deals.find(x => x.id === a.dealId);
+      if (d) openDeal(d, true);
+    } else if (kind === 'task') {
+      const t = tasks.find(x => x.id === id);
+      if (t) {
+        closeDialogs();
+        setTaskEdit({ item: t, isNew: false });
+      }
+    } else if (kind === 'project') openProject(id);
+    else {
+      const inv = invoices.find(x => x.id === id);
+      if (inv) openInvoice(inv);
+    }
+  };
+  const dismissAlert = (id: string) => setAlerts(prev => prev.map(a => (a.id === id ? { ...a, dismissed: true } : a)));
+
   const newInvoice = (deal?: Deal) => {
     closeDialogs();
     setInvoiceEdit({ item: deal ? invoiceFromDeal(deal, new Date()) : blankInvoice(new Date()), isNew: true });
@@ -766,6 +801,28 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
           </nav>
         </div>
 
+        {ringing.length > 0 && (
+          <section aria-label="Avvisi" className="px-4 sm:px-6 pt-4 space-y-2">
+            {ringing.map(({ alert, entry }) => (
+              <div key={alert.id} role="alert" className={`${panel} border-l-4 ${entry.status === 'overdue' ? 'border-late' : 'border-today'} px-3 py-2 flex flex-wrap items-center gap-3 text-ink`}>
+                <Bell className={`w-5 h-5 shrink-0 ${entry.status === 'overdue' ? 'text-late' : 'text-today'}`} aria-hidden />
+                <div className="flex-1 min-w-0">
+                  <p className="font-semibold truncate">{entry.label}{entry.sub ? ` · ${entry.sub}` : ''}</p>
+                  <p className="text-sm text-ink-2">
+                    {new Date(`${entry.day}T00:00`).toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long' })}
+                    {entry.time ? ` alle ${entry.time}` : ''} · avviso {offsetLabel(alert.offset).toLowerCase()}
+                    {entry.status === 'overdue' ? ' · in ritardo' : ''}
+                  </p>
+                </div>
+                <button onClick={() => openEntry(entry.kind, entry.id)} className="h-9 px-3 rounded bg-go text-white font-semibold hover:bg-[#156d36]">Apri</button>
+                <button onClick={() => dismissAlert(alert.id)} aria-label={`Chiudi l'avviso: ${entry.aria}`} className="p-2 rounded hover:bg-paper">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            ))}
+          </section>
+        )}
+
         {view === 'feed' && (
           <Feed
             feed={feed}
@@ -1086,6 +1143,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
             onOpenProject={openProject}
             invoices={invoices}
             onOpenInvoice={openInvoice}
+            alerts={user.role === 'lettura' ? undefined : { list: alerts, meId, onChange: setAlerts }}
           />
         )}
         {view === 'documenti' && (
