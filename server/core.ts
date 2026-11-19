@@ -4,7 +4,7 @@ import { scryptSync, randomBytes, timingSafeEqual, createHash, randomUUID } from
 import { parseBackup, migrateDeals, migrateTasks, refreshStageColors, dateKey, type Backup, type Stage } from '../src/logic.ts';
 import { campaignHtml, validEmail } from '../src/crm.ts';
 
-export const ROW_COLLECTIONS = ['deals', 'clients', 'companies', 'leads', 'timeline', 'invoices', 'tasks', 'employees', 'activities', 'projects', 'products', 'docs', 'feed', 'kb', 'messages', 'campaigns', 'stock', 'resources', 'bookings', 'flows', 'templates', 'trash', 'alerts'];
+export const ROW_COLLECTIONS = ['deals', 'clients', 'companies', 'leads', 'timeline', 'invoices', 'tasks', 'employees', 'activities', 'projects', 'products', 'docs', 'feed', 'kb', 'messages', 'campaigns', 'stock', 'resources', 'bookings', 'flows', 'templates', 'trash', 'alerts', 'folders', 'doccats'];
 /** Stored as one record (id "all") because order or shape matters as a whole. */
 export const WHOLE_COLLECTIONS = ['stages', 'pipelines', 'rules', 'settings', 'fields', 'lists'];
 /** Shared configuration: only administrators may change it. */
@@ -245,7 +245,7 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       deals: md.deals, clients: md.clients, tasks: mt.tasks, employees: mt.employees,
       activities: raw('activities') ?? [], projects: raw('projects') ?? [], products: raw('products') ?? [],
       docs: raw('docs') ?? [], feed: raw('feed') ?? [], kb: raw('kb') ?? [], messages: raw('messages') ?? [], campaigns: raw('campaigns') ?? [],
-      stock: raw('stock') ?? [], resources: raw('resources') ?? [], bookings: raw('bookings') ?? [], flows: raw('flows') ?? [], templates: raw('templates') ?? [], trash: raw('trash') ?? [], alerts: raw('alerts') ?? [],
+      stock: raw('stock') ?? [], resources: raw('resources') ?? [], bookings: raw('bookings') ?? [], flows: raw('flows') ?? [], templates: raw('templates') ?? [], trash: raw('trash') ?? [], alerts: raw('alerts') ?? [], folders: raw('folders') ?? [], doccats: raw('doccats') ?? [],
       companies: raw('companies') ?? [], leads: raw('leads') ?? [], timeline: raw('timeline') ?? [], invoices: raw('invoices') ?? [],
     };
     const settings = raw('settings');

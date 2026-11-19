@@ -111,6 +111,8 @@ export interface Doc {
   ownerType: DocOwner;
   ownerId: string;
   createdAt: number;
+  folderId?: string; // Documents page folder, missing or '' = top level
+  categoryId?: string; // coloured category, missing or '' = none
 }
 
 export interface Settings {

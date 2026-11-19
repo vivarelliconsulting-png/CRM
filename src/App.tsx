@@ -37,6 +37,7 @@ import { Feed } from './views/Feed.tsx';
 import { Knowledge } from './views/Knowledge.tsx';
 import { Deals } from './views/Deals.tsx';
 import { CalendarView } from './views/CalendarView.tsx';
+import type { DocFolder, DocCategory } from './folders.ts';
 import { calendarEntries, dueAlerts, offsetLabel, type Alert } from './calendar.ts';
 import { Quotes } from './views/Quotes.tsx';
 import { Analytics } from './views/Analytics.tsx';
@@ -102,6 +103,8 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
   const [resources, setResources] = useSyncedRows<Resource>('resources', rows('resources'));
   const [bookings, setBookings] = useSyncedRows<Booking>('bookings', rows('bookings'));
   const [alerts, setAlerts] = useSyncedRows<Alert>('alerts', rows('alerts'));
+  const [folders, setFolders] = useSyncedRows<DocFolder>('folders', rows('folders'));
+  const [docCats, setDocCats] = useSyncedRows<DocCategory>('doccats', rows('doccats'));
   // When each chat was last read on this computer.
   const [lastRead, setLastRead] = useState<Record<string, number>>(() => load('affari.chatLetti', {}));
   useEffect(() => save('affari.chatLetti', lastRead), [lastRead]);
@@ -205,14 +208,14 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
   };
 
   // ---- Documents ----
-  const uploadDocs = async (files: File[], ownerType: DocOwner, ownerId: string) => {
+  const uploadDocs = async (files: File[], ownerType: DocOwner, ownerId: string, place?: { folderId: string; categoryId: string }) => {
     for (const f of files) {
       const max = user.maxFile ?? MAX_FILE_BYTES;
       if (f.size > max) {
         alert(`"${f.name}" supera ${Math.round(max / 1024 / 1024)} MB e non è stato caricato.`);
         continue;
       }
-      const doc: Doc = { id: newId(), name: f.name, type: f.type, size: f.size, ownerType, ownerId, createdAt: Date.now() };
+      const doc: Doc = { id: newId(), name: f.name, type: f.type, size: f.size, ownerType, ownerId, createdAt: Date.now(), ...(place?.folderId ? { folderId: place.folderId } : {}), ...(place?.categoryId ? { categoryId: place.categoryId } : {}) };
       try {
         await putFile(doc.id, f);
         setDocs(prev => [...prev, doc]);
@@ -1154,9 +1157,18 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
             deals={deals}
             projects={projects}
             companies={companies}
+            folders={folders}
+            categories={docCats}
+            readOnly={user.role === 'lettura'}
             onUpload={uploadDocs}
             onOpenDoc={openDoc}
             onDeleteDoc={doc => deleteDocs(d => d.id === doc.id)}
+            onUpdateDocs={changed => {
+              const byId = new Map(changed.map(d => [d.id, d]));
+              setDocs(prev => prev.map(d => byId.get(d.id) ?? d));
+            }}
+            onSetFolders={setFolders}
+            onSetCategories={setDocCats}
             onOpenOwner={(type, id) => {
               const c = type === 'client' && clients.find(x => x.id === id);
               const d = type === 'deal' && deals.find(x => x.id === id);
