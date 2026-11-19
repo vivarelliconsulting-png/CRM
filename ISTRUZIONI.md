@@ -60,11 +60,11 @@ Sostituisci i file del programma **senza toccare la cartella `data`**, poi `npm 
 Il CRM può girare anche su Netlify: le pagine sono il sito, i dati stanno in **Netlify Database** (Postgres) e i documenti in **Netlify Blobs**.
 Il codice è lo stesso della versione in ufficio (`server/core.ts`); cambia solo dove stanno i dati (`server/netlify.ts`).
 
-- Indirizzo: https://crm-affari-evoluzionetech.netlify.app (pannello: https://app.netlify.com/projects/crm-affari-evoluzionetech).
+- Indirizzo: https://crm-vivarelli.netlify.app (pannello: https://app.netlify.com/projects/crm-vivarelli). Codice su GitHub: https://github.com/vivarelliconsulting-png/CRM.
 - **Primo accesso**: si crea l'amministratore inserendo il *codice di installazione*, che è la variabile `CRM_SETUP_KEY` nelle impostazioni del sito su Netlify. Dopo il primo accesso il codice non serve più.
 - **Portare i dati dall'ufficio**: nel CRM in ufficio Impostazioni › Scarica backup; in quello online Impostazioni › Ripristina da backup.
   Gli accessi dei colleghi vanno ricreati in Utenti (le password non sono nel backup).
 - **Limiti di Netlify**: documenti fino a 4 MB l'uno; backup da ripristinare fino a 5,5 MB e da scaricare fino a 20 MB.
-- **Aggiornare**: dalla cartella del progetto `netlify deploy --prod` (compila e pubblica).
+- **Aggiornare**: `git push` sul ramo `main`; Netlify compila e pubblica da solo.
 - **Costi**: ogni scheda aperta interroga il server ogni 15 secondi (mai a scheda nascosta), e il database resta acceso finché qualcuno usa il CRM.
   Il piano Free basta per provare; per l'uso quotidiano di più persone serve un piano a pagamento. Controlla i consumi nel pannello di Netlify.
