@@ -45,7 +45,8 @@ export function Projects(props: Props) {
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<ProjectStatus | 'tutti' | 'modelli'>('aperto');
   const [ownerFilter, setOwnerFilter] = useState(''); // '' = everyone
-  const [mode, setMode] = useState<'elenco' | 'timeline'>('elenco');
+  const [mode, setMode] = useState<'elenco' | 'kanban' | 'timeline'>(() => load('progetti.vista', 'elenco'));
+  useEffect(() => save('progetti.vista', mode), [mode]);
   // Saved filters are a personal convenience, kept in this browser like the other view preferences.
   const [saved, setSaved] = useState<SavedFilter[]>(() => load('progetti.filtriSalvati', []));
   useEffect(() => save('progetti.filtriSalvati', saved), [saved]);
@@ -62,7 +63,7 @@ export function Projects(props: Props) {
   const q = query.trim().toLowerCase();
   const rows = projects
     .filter(p => (statusFilter === 'modelli') === Boolean(p.template)) // models only under "Modelli"
-    .filter(p => statusFilter === 'tutti' || statusFilter === 'modelli' || (p.status ?? 'aperto') === statusFilter)
+    .filter(p => mode === 'kanban' || statusFilter === 'tutti' || statusFilter === 'modelli' || (p.status ?? 'aperto') === statusFilter) // the board shows every status as a column
     .filter(p => !ownerFilter || p.ownerId === ownerFilter)
     .filter(p => !q || p.name.toLowerCase().includes(q) || clientById.get(p.clientId)?.name.toLowerCase().includes(q))
     .sort((a, b) => b.createdAt - a.createdAt); // newest first, as in Teamleader
@@ -84,7 +85,7 @@ export function Projects(props: Props) {
           <Plus className="w-4 h-4" aria-hidden /> Crea
         </button>
         <GlassSearch value={query} onChange={setQuery} placeholder="Cerca per nome o cliente" label="Cerca progetti" />
-        <select aria-label="Stato del progetto" value={statusFilter} onChange={e => setStatusFilter(e.target.value as ProjectStatus | 'tutti' | 'modelli')} className="glass h-10 px-2 rounded font-semibold [&>option]:text-ink">
+        <select aria-label="Stato del progetto" value={mode === 'kanban' && statusFilter !== 'modelli' ? 'tutti' : statusFilter} disabled={mode === 'kanban'} title={mode === 'kanban' ? 'Nel Kanban ogni stato è una colonna' : undefined} onChange={e => setStatusFilter(e.target.value as ProjectStatus | 'tutti' | 'modelli')} className="glass h-10 px-2 rounded font-semibold [&>option]:text-ink disabled:opacity-60">
           {Object.entries(PROJECT_STATUS_LABELS).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
           <option value="tutti">Tutti</option>
           <option value="modelli">Modelli</option>
@@ -111,7 +112,7 @@ export function Projects(props: Props) {
           </div>
         </details>
         <div className="glass flex rounded p-0.5" role="group" aria-label="Vista">
-          {([['elenco', 'Elenco'], ['timeline', 'Timeline']] as const).map(([key, label]) => (
+          {([['elenco', 'Elenco'], ['kanban', 'Kanban'], ['timeline', 'Timeline']] as const).map(([key, label]) => (
             <button key={key} onClick={() => setMode(key)} aria-pressed={mode === key} className={`h-9 px-3 rounded font-semibold ${mode === key ? 'glass-on' : 'hover:bg-white/10'}`}>{label}</button>
           ))}
         </div>
@@ -130,6 +131,16 @@ export function Projects(props: Props) {
           </div>
         ) : mode === 'timeline' ? (
           <Timeline projects={rows} tasks={tasks} now={now} onOpenProject={onOpenProject} />
+        ) : mode === 'kanban' ? (
+          <ProjectKanban
+            projects={rows}
+            tasks={tasks}
+            now={now}
+            clientName={id => clientById.get(id)?.name}
+            ownerName={id => employeeById.get(id)?.name}
+            onOpenProject={onOpenProject}
+            onSetStatus={(p, status) => props.onUpdateProject({ ...p, status })}
+          />
         ) : (
           <div className={`${panel} overflow-x-auto`}>
             <table className="w-full min-w-[900px] text-left">
@@ -178,6 +189,86 @@ export function Projects(props: Props) {
         )}
       </main>
     </>
+  );
+}
+
+const STATUS_COLOR: Record<ProjectStatus, string> = { aperto: '#1a8442', 'in-attesa': '#a86f00', chiuso: '#5b6573' };
+
+/** Projects as cards in one column per status; dragging a card (or its "Sposta in" menu) changes the status. */
+function ProjectKanban({ projects, tasks, now, clientName, ownerName, onOpenProject, onSetStatus }: {
+  projects: Project[]; tasks: Task[]; now: Date; clientName: (id: string) => string | undefined; ownerName: (id: string) => string | undefined;
+  onOpenProject: (id: string) => void; onSetStatus: (p: Project, status: ProjectStatus) => void;
+}) {
+  const [dragOver, setDragOver] = useState<ProjectStatus | null>(null);
+  const statuses = Object.keys(PROJECT_STATUS_LABELS) as ProjectStatus[];
+  const move = (id: string, status: ProjectStatus) => {
+    const p = projects.find(x => x.id === id);
+    if (p && (p.status ?? 'aperto') !== status) onSetStatus(p, status);
+  };
+  return (
+    <div className="flex gap-3 overflow-x-auto snap-x pb-2">
+      {statuses.map(status => {
+        const cards = projects.filter(p => (p.status ?? 'aperto') === status);
+        return (
+          <section
+            key={status}
+            aria-label={`${PROJECT_STATUS_LABELS[status]}, ${cards.length} progetti`}
+            onDragOver={e => { e.preventDefault(); setDragOver(status); }}
+            onDragLeave={() => setDragOver(s => (s === status ? null : s))}
+            onDrop={e => { e.preventDefault(); move(e.dataTransfer.getData('text/plain'), status); setDragOver(null); }}
+            className={`snap-start shrink-0 w-[min(85vw,320px)] md:flex-1 md:min-w-[260px] flex flex-col rounded-md p-1.5 transition-colors ${dragOver === status ? 'bg-white/15' : ''}`}
+          >
+            <h2 className="stage-head h-9 pl-3 pr-5 flex items-center gap-1.5 font-semibold" style={{ background: STATUS_COLOR[status] }}>
+              <span className="truncate">{PROJECT_STATUS_LABELS[status]}</span>
+              <span className="font-normal opacity-80">{cards.length}</span>
+            </h2>
+            <ul className="mt-3 flex flex-col gap-2 min-h-24">
+              {cards.map(p => {
+                const prog = projectProgress(tasks, p.id);
+                const pct = Math.round(prog.ratio * 100);
+                const due = deadlineStatus(p.deadline, status === 'chiuso' || (prog.total > 0 && prog.done === prog.total), now);
+                const owner = ownerName(p.ownerId ?? '');
+                const client = clientName(p.clientId);
+                return (
+                  <li
+                    key={p.id}
+                    draggable
+                    onDragStart={e => e.dataTransfer.setData('text/plain', p.id)}
+                    onDragEnd={() => setDragOver(null)}
+                    className="rounded bg-surface text-ink shadow-[0_1px_2px_rgb(0_0_0/0.15)] hover:shadow-[0_3px_10px_rgb(0_0_0/0.25)] cursor-grab active:cursor-grabbing px-3.5 pt-3 pb-2.5 space-y-2"
+                  >
+                    <div className="flex items-start gap-2">
+                      <button onClick={() => onOpenProject(p.id)} className="flex-1 text-left font-semibold hover:underline">{p.name}</button>
+                      {p.number != null && <span className="text-sm text-muted tabular-nums">#{p.number}</span>}
+                    </div>
+                    {client && <p className="text-sm text-ink-2 truncate">{client}</p>}
+                    <div>
+                      <div className="h-1.5 rounded-full bg-paper overflow-hidden" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label={`Avanzamento ${p.name}`}>
+                        <div className="h-full bg-go rounded-full" style={{ width: `${pct}%` }} />
+                      </div>
+                      <span className="text-xs text-ink-2">{pct}% · {prog.done}/{prog.total} incarichi</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {owner && <span title={owner}><Avatar name={owner} size={22} /></span>}
+                      {due && <span className={`text-xs px-1.5 py-0.5 rounded font-semibold whitespace-nowrap ${DUE_STYLE[due]}`}>{formatDay(p.deadline)}</span>}
+                      <select
+                        value={status}
+                        onChange={e => move(p.id, e.target.value as ProjectStatus)}
+                        aria-label={`Sposta ${p.name} in`}
+                        className="ml-auto h-7 px-1 rounded border border-line bg-surface text-xs text-ink-2"
+                      >
+                        {statuses.map(s => <option key={s} value={s}>{PROJECT_STATUS_LABELS[s]}</option>)}
+                      </select>
+                    </div>
+                  </li>
+                );
+              })}
+              {cards.length === 0 && <li className="rounded border border-dashed border-white/40 px-3 py-6 text-center text-sm text-white/80">Trascina qui un progetto</li>}
+            </ul>
+          </section>
+        );
+      })}
+    </div>
   );
 }
 
