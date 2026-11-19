@@ -567,35 +567,6 @@ export function unreadByConversation(messages: Message[], me: string, lastRead: 
   return out;
 }
 
-// ---- Inventory ----
-
-export interface StockMove {
-  id: string;
-  productId: string;
-  qty: number; // positive = in (carico), negative = out (scarico)
-  date: string; // "YYYY-MM-DD"
-  note: string;
-  dealId?: string; // set on the automatic out-movement of a won deal
-  by: string; // employee id
-  createdAt: number;
-}
-
-/** Stock on hand per product. */
-export function stockLevels(moves: StockMove[]): Map<string, number> {
-  const out = new Map<string, number>();
-  for (const m of moves) out.set(m.productId, (out.get(m.productId) ?? 0) + m.qty);
-  return out;
-}
-
-/** The out-movements a won deal causes: one per stocked product in its lines, with stable ids so winning twice never counts twice. */
-export function dealStockMoves(deal: Deal, stocked: Set<string>, by: string, now: Date): StockMove[] {
-  const qty = new Map<string, number>();
-  for (const it of deal.items) if (it.productId && stocked.has(it.productId) && it.qty > 0) qty.set(it.productId, (qty.get(it.productId) ?? 0) + it.qty);
-  return [...qty].map(([productId, q]) => ({
-    id: `v-${deal.id}-${productId}`.slice(0, 64), productId, qty: -q, date: dateKey(now), note: `Affare vinto: ${deal.title}`, dealId: deal.id, by, createdAt: now.getTime(),
-  }));
-}
-
 // ---- Bookings ----
 
 export interface Resource {

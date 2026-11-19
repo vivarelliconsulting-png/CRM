@@ -396,18 +396,6 @@ export function ProductDialog({ product, isNew, onSave, onDelete, onClose }: {
           <input type="checkbox" checked={d.active} onChange={e => set('active', e.target.checked)} className="w-5 h-5 accent-[#2067b0]" />
           Disponibile nei nuovi affari
         </label>
-        <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
-          <label className="flex items-center gap-2">
-            <input type="checkbox" checked={Boolean(d.stocked)} onChange={e => set('stocked', e.target.checked)} className="w-5 h-5 accent-[#2067b0]" />
-            Gestisci la giacenza in magazzino
-          </label>
-          {d.stocked && (
-            <label className="flex items-center gap-2">
-              Scorta minima
-              <input type="number" min="0" step="1" value={d.minStock ?? 0} onChange={e => set('minStock', Math.max(0, Number(e.target.value) || 0))} className={`${field} w-24`} />
-            </label>
-          )}
-        </div>
         <div className="flex flex-wrap gap-2 border-t border-line pt-4">
           <button className={primaryBtn}>{isNew ? 'Crea prodotto' : 'Salva'}</button>
           <button type="button" onClick={onClose} className={ghostBtn}>Annulla</button>

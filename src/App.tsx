@@ -47,15 +47,14 @@ import { Messenger } from './views/Messenger.tsx';
 import { Marketing } from './views/Marketing.tsx';
 import { Flows, NEW_PROJECT } from './views/Flows.tsx';
 import { Efficiency, Templates, Trash } from './views/TaskExtras.tsx';
-import { stampCompletion, taskFromTemplate, expiredTrash, unreadByConversation, dealStockMoves, type Flow, type TaskTemplate, type TrashItem, type Message, type Campaign, type StockMove, type Resource, type Booking } from './crm.ts';
-import { Inventory } from './views/Inventory.tsx';
+import { stampCompletion, taskFromTemplate, expiredTrash, unreadByConversation, type Flow, type TaskTemplate, type TrashItem, type Message, type Campaign, type Resource, type Booking } from './crm.ts';
 import { Bookings } from './views/Bookings.tsx';
 
-type View = 'preventivi' | 'flussi' | 'efficienza' | 'modelli' | 'cestino' | 'messenger' | 'marketing' | 'inventario' | 'prenotazioni' | 'feed' | 'kb' | 'lead' | 'affari' | 'clienti' | 'aziende' | 'fatture' | 'prodotti' | 'analisi' | 'incarichi' | 'progetti' | 'calendario' | 'documenti' | 'dipendenti';
+type View = 'preventivi' | 'flussi' | 'efficienza' | 'modelli' | 'cestino' | 'messenger' | 'marketing' | 'prenotazioni' | 'feed' | 'kb' | 'lead' | 'affari' | 'clienti' | 'aziende' | 'fatture' | 'prodotti' | 'analisi' | 'incarichi' | 'progetti' | 'calendario' | 'documenti' | 'dipendenti';
 
 // Left rail = areas; top bar = the pages of the current area.
 const AREAS = [
-  { label: 'CRM', color: '#2f8fe8', icon: Briefcase, pages: [['lead', 'Lead'], ['affari', 'Affari'], ['preventivi', 'Preventivi'], ['clienti', 'Contatti'], ['aziende', 'Aziende'], ['fatture', 'Fatture'], ['prodotti', 'Prodotti'], ['inventario', 'Inventario'], ['analisi', 'Analisi'], ['marketing', 'Marketing']] },
+  { label: 'CRM', color: '#2f8fe8', icon: Briefcase, pages: [['lead', 'Lead'], ['affari', 'Affari'], ['preventivi', 'Preventivi'], ['clienti', 'Contatti'], ['aziende', 'Aziende'], ['fatture', 'Fatture'], ['prodotti', 'Prodotti'], ['analisi', 'Analisi'], ['marketing', 'Marketing']] },
   { label: 'Collaborazione', color: '#16a571', icon: MessagesSquare, pages: [['messenger', 'Messenger'], ['feed', 'Feed'], ['kb', 'Knowledge base']] },
   { label: 'Incarichi e progetti', color: '#f08c1a', icon: ListChecks, pages: [['incarichi', 'Task'], ['flussi', 'Flussi'], ['progetti', 'Progetti'], ['efficienza', 'Efficienza'], ['modelli', 'Modelli'], ['cestino', 'Cestino']] },
   { label: 'Calendario', color: '#e5484d', icon: CalendarDays, pages: [['calendario', 'Calendario'], ['prenotazioni', 'Prenotazioni']] },
@@ -96,7 +95,6 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
   const [timeline, setTimeline] = useSyncedRows<TimelineEntry>('timeline', rows('timeline'));
   const [messages, setMessages] = useSyncedRows<Message>('messages', rows('messages'));
   const [campaigns] = useSyncedRows<Campaign>('campaigns', rows('campaigns'));
-  const [stock, setStock] = useSyncedRows<StockMove>('stock', rows('stock'));
   const [flows, setFlows] = useSyncedRows<Flow>('flows', rows('flows'));
   const [templates, setTemplates] = useSyncedRows<TaskTemplate>('templates', rows('templates'));
   const [trash, setTrash] = useSyncedRows<TrashItem>('trash', rows('trash'));
@@ -121,7 +119,11 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
   const syncStatus = useSyncStatus();
   const [usersOpen, setUsersOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
-  const [view, setView] = useState<View>(() => load('affari.view', 'affari'));
+  // A remembered page that no longer exists (e.g. the removed 'inventario') falls back to Affari.
+  const [view, setView] = useState<View>(() => {
+    const saved = load<string>('affari.view', 'affari');
+    return AREAS.some(a => a.pages.some(([key]) => key === saved)) ? saved as View : 'affari';
+  });
   const [openProjectId, setOpenProjectId] = useState<string | null>(null);
 
   const [dealEdit, setDealEdit] = useState<{ deal: Deal; isNew: boolean; focusActivity: boolean } | null>(null);
@@ -164,7 +166,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
     const numbered = numberRecords(deals);
     if (numbered) setDeals(numbered);
   }, [deals]); // eslint-disable-line react-hooks/exhaustive-deps
-  // Refresh "x min fa", overdue badges and the clock once a minute.
+  // Refresh "x min fa" and overdue badges once a minute.
   useEffect(() => {
     const t = setInterval(() => setNow(new Date()), 60000);
     return () => clearInterval(t);
@@ -286,11 +288,6 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
     const changes = describeDealChanges(before, saved, nameOf);
     if (changes.length) track('deal', saved.id, 'change', `Modificato: ${changes.join('; ')}`);
     if (before.outcome !== saved.outcome) {
-      // Stocked products leave the warehouse when the deal is won, and come back if it is reopened or lost.
-      if (saved.outcome === 'vinto') {
-        const out = dealStockMoves(saved, new Set(products.filter(pr => pr.stocked).map(pr => pr.id)), meId, new Date());
-        if (out.length) setStock(prev => [...prev.filter(m => !out.some(o => o.id === m.id)), ...out]);
-      } else if (before.outcome === 'vinto') setStock(prev => prev.filter(m => m.dealId !== saved.id));
       if (saved.outcome === 'vinto') {
         track('deal', saved.id, 'won', `Affare vinto (${formatEuro(saved.amount)})`);
         log(`ha vinto l'affare (${formatEuro(saved.amount)})`, link);
@@ -762,11 +759,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
               </span>
             )}
             {syncStatus === 'saving' && <span role="status" className="ml-auto text-white/80 whitespace-nowrap">Salvataggio…</span>}
-            <span className={`${syncStatus === 'ok' ? 'ml-auto ' : ''}glass rounded-full px-3 py-1 font-semibold tabular-nums`}>
-              <span className="hidden sm:inline">{now.toLocaleDateString('it-IT', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })} · </span>
-              {now.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' })}
-            </span>
-            <button onClick={() => setSettingsOpen(true)} className="flex items-center gap-2 h-9 pl-1 pr-2 rounded-full hover:bg-white/10" aria-label={`Utente: ${me?.name ?? user.username}. Impostazioni`}>
+            <button onClick={() => setSettingsOpen(true)} className={`${syncStatus === 'ok' && user.role !== 'lettura' ? 'ml-auto ' : ''}flex items-center gap-2 h-9 pl-1 pr-2 rounded-full hover:bg-white/10`} aria-label={`Utente: ${me?.name ?? user.username}. Impostazioni`}>
               {me ? <Avatar name={me.name} size={30} /> : <span className="w-[30px] h-[30px] rounded-full bg-white/25" />}
               <span className="hidden md:inline whitespace-nowrap">{me?.name ?? user.username}</span>
             </button>
@@ -867,18 +860,6 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
               if (!tasks.some(x => x.id === t.id)) log(`ha creato l'incarico «${t.title}» nel flusso «${flows.find(f => f.id === t.flowId)?.name ?? ''}»`);
             }}
             onOpenTask={t => setTaskEdit({ item: t, isNew: false })}
-          />
-        )}
-        {view === 'inventario' && (
-          <Inventory
-            products={products}
-            moves={stock}
-            deals={deals}
-            employees={employees}
-            meId={meId}
-            onAdd={m => setStock(prev => [...prev, m])}
-            onOpenDeal={openDeal}
-            onOpenProduct={p => setProductEdit({ item: p, isNew: false })}
           />
         )}
         {view === 'prenotazioni' && (

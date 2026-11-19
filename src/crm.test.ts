@@ -3,7 +3,7 @@ import { DEFAULT_STAGES, type Client, type Deal, type Employee, type Task } from
 import {
   companyIdFor, splitCompanies, blankCompany, nextRecurrence, addMonths, convertLead, blankLead, funnel, performance, topClients,
   toCsv, parseCsv, guessMapping, companyFromImport, projectFromImport, taskFromImport, quoteFromImport, importDate, parseAmount, periodStart, describeDealChanges, describeTaskChanges, pipelinesFromStages, allStages, pipelineOf,
-  validEmail, campaignHtml, campaignRecipients, unreadByConversation, conversationOf, GENERAL_CHAT, stockLevels, dealStockMoves, bookingConflict, stampCompletion, nextAssignee, flowTask, flowStats, efficiency, taskFromTemplate, expiredTrash, type Flow, type TrashItem, type TimelineEntry, type Message, type Booking,
+  validEmail, campaignHtml, campaignRecipients, unreadByConversation, conversationOf, GENERAL_CHAT, bookingConflict, stampCompletion, nextAssignee, flowTask, flowStats, efficiency, taskFromTemplate, expiredTrash, type Flow, type TrashItem, type TimelineEntry, type Message, type Booking,
 } from './crm.ts';
 import { notProjectFile, notTaskFile } from './csvFields.ts';
 
@@ -145,19 +145,6 @@ assert.equal(conversationOf(msgs[1], 'io'), 'sara');
 assert.equal(conversationOf(msgs[3], 'io'), GENERAL_CHAT);
 assert.deepEqual(unreadByConversation(msgs, 'io', {}), { sara: 2, [GENERAL_CHAT]: 1 });
 assert.deepEqual(unreadByConversation(msgs, 'io', { sara: 2, [GENERAL_CHAT]: 3 }), { sara: 1 });
-
-// Inventory: levels are the sum of movements; a won deal takes out only stocked products, once per product.
-const won = deal('w1', { title: 'Fornitura', items: [
-  { productId: 'sedia', name: 'Sedia', qty: 4, price: 50, vat: 22 },
-  { productId: 'sedia', name: 'Sedia', qty: 2, price: 50, vat: 22 },
-  { productId: 'consulenza', name: 'Consulenza', qty: 3, price: 80, vat: 22 },
-  { productId: '', name: 'Riga libera', qty: 1, price: 10, vat: 22 },
-] });
-const outMoves = dealStockMoves(won, new Set(['sedia']), 'e1', new Date('2026-11-05T10:00'));
-assert.deepEqual(outMoves.map(m => [m.id, m.productId, m.qty, m.dealId, m.date]), [['v-w1-sedia', 'sedia', -6, 'w1', '2026-11-05']]);
-const levels = stockLevels([{ ...outMoves[0] }, { id: 'c1', productId: 'sedia', qty: 10, date: '', note: '', by: '', createdAt: 0 }]);
-assert.equal(levels.get('sedia'), 4);
-assert.equal(levels.get('consulenza'), undefined);
 
 // Bookings: overlapping slots on the same resource and day conflict; touching or elsewhere is fine.
 const bk = (id: string, start: string, end: string, extra: Partial<Booking> = {}): Booking => ({ id, resourceId: 'sala', date: '2026-11-05', start, end, title: id, clientId: '', note: '', by: '', ...extra });

@@ -98,8 +98,6 @@ export interface Product {
   price: number; // net
   vat: number;
   active: boolean;
-  stocked?: boolean; // physical goods kept in stock: counted in Inventario
-  minStock?: number; // warn below this quantity
 }
 
 export type DocOwner = 'client' | 'deal' | 'project' | 'company' | 'task';

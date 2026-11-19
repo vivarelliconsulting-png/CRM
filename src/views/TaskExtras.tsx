@@ -97,7 +97,8 @@ export function Templates({ templates, projects, projectTemplates, tasks, employ
             </div>
           </section>
         )}
-        {projectTemplates.length > 0 && <h2 className="text-lg font-semibold -mb-4">Modelli di incarico</h2>}
+        <section aria-labelledby="modelli-incarico">
+        <h2 id="modelli-incarico" className="text-lg font-semibold mb-2">Modelli di incarico</h2>
         {!projects.length ? (
           <div className={`${panel} p-10 text-center`}>Crea prima un progetto: ogni incarico appartiene a un progetto.</div>
         ) : templates.length === 0 ? (
@@ -136,6 +137,7 @@ export function Templates({ templates, projects, projectTemplates, tasks, employ
             </table>
           </div>
         )}
+        </section>
       </main>
       {edit && (
         <Modal title={edit.isNew ? 'Nuovo modello' : 'Modello'} onClose={() => setEdit(null)}>
