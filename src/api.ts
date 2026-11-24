@@ -3,7 +3,7 @@
 export const clientId = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
 export class AuthError extends Error {}
-/** The server refused the change for this user's role: retrying will not help. */
+/** The server refused the change (not allowed for this role, or not valid): retrying will not help. */
 export class ForbiddenError extends Error {}
 
 export async function api<T = unknown>(path: string, init: { method?: string; body?: unknown; raw?: BodyInit; type?: string } = {}): Promise<T> {
@@ -27,7 +27,7 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
     throw new Error('Il server del CRM non è avviato. Sul computer server apri «avvia-crm.bat» (oppure «npm start»), poi usa l\'indirizzo http://localhost:3100 e premi Riprova.');
   }
   const data = await res.json().catch(() => ({}));
-  if (res.status === 403) throw new ForbiddenError((data as { error?: string }).error ?? 'Operazione non consentita.');
+  if (res.status === 403 || res.status === 400) throw new ForbiddenError((data as { error?: string }).error ?? 'Operazione non consentita.');
   if (!res.ok) throw new Error((data as { error?: string }).error ?? `Errore ${res.status}`);
   return data as T;
 }

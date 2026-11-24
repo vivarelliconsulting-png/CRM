@@ -74,10 +74,6 @@ function blobFiles(): Files {
       return b ? new Uint8Array(b) : null;
     },
     delete: id => store.delete(id),
-    clear: async () => {
-      const { blobs } = await store.list();
-      await Promise.all(blobs.map(b => store.delete(b.key)));
-    },
   };
 }
 

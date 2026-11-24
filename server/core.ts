@@ -9,6 +9,20 @@ export const ROW_COLLECTIONS = ['deals', 'clients', 'companies', 'leads', 'timel
 export const WHOLE_COLLECTIONS = ['stages', 'pipelines', 'rules', 'settings', 'fields', 'lists'];
 /** Shared configuration: only administrators may change it. */
 const ADMIN_ONLY = new Set([...WHOLE_COLLECTIONS, 'campaigns']);
+/** What a "propri" user may write; employees only their own card. */
+const PROPRI_WRITES = new Set(['deals', 'leads', 'clients', 'companies', 'activities', 'timeline', 'invoices', 'docs', 'tasks', 'projects', 'feed', 'messages', 'bookings', 'alerts', 'trash', 'folders', 'doccats', 'kb', 'employees']);
+/** The fields the pages cannot do without, with their empty value: a record without them would break the app for everyone. */
+const REQUIRED: Record<string, Record<string, '' | []>> = {
+  deals: { title: '', items: [] }, leads: { title: '' }, clients: { name: '' }, companies: { name: '' }, employees: { name: '' },
+  activities: { due: '' }, tasks: { title: '', due: '' }, projects: { name: '', deadline: '' }, products: { name: '' }, docs: { name: '' },
+  invoices: { date: '', dueDate: '', items: [], payments: [] }, feed: { text: '' }, timeline: { text: '' },
+};
+const fits = (value: unknown, empty: '' | []) => (Array.isArray(empty) ? Array.isArray(value) && value.every(x => x && typeof x === 'object') : typeof value === 'string');
+/** The required fields a record lacks (or has with the wrong type). */
+const lacking = (collection: string, d: Record<string, unknown>) => Object.entries(REQUIRED[collection] ?? {}).filter(([k, empty]) => !fits(d[k], empty));
+/** The only fields of an issued invoice that may still change (dealId only to be emptied, status only to 'annullata'). */
+const ISSUED_EDITABLE = new Set(['payments', 'notes', 'dealId', 'status']);
+
 type Role = 'admin' | 'completo' | 'propri' | 'lettura';
 const ROLES: Role[] = ['admin', 'completo', 'propri', 'lettura'];
 const COLLECTIONS = new Set([...ROW_COLLECTIONS, ...WHOLE_COLLECTIONS]);
@@ -41,7 +55,6 @@ export interface Files {
   put(id: string, body: Uint8Array): Promise<void>;
   get(id: string): Promise<Uint8Array | null>;
   delete(id: string): Promise<void>;
-  clear(): Promise<void>;
 }
 
 /** Full backups kept by the server (same JSON as "Scarica backup"): daily, before each restore, and made by hand. */
@@ -137,7 +150,8 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
   const bump = async (key: string, d: Db = db) =>
     Number((await d.get<{ value: string }>("INSERT INTO meta (key, value) VALUES (?, '1') ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(meta.value AS INTEGER) + 1 AS TEXT) RETURNING value", [key]))!.value);
   let epochReady: Promise<void> | null = null;
-  const ensureEpoch = () => (epochReady ??= db.run('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING', ['epoch', randomUUID()]));
+  const ensureEpoch = () =>
+    (epochReady ??= db.run('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING', ['epoch', randomUUID()]).catch(e => ((epochReady = null), Promise.reject(e))));
 
   // Writes go through a transaction (Db.tx), so "seq" values commit in order.
   const writeRecord = async (d: Db, collection: string, id: string, data: unknown, by: string) =>
@@ -149,12 +163,16 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
     if (exists) await d.run('UPDATE records SET data = NULL, deleted = 1, seq = ?, "by" = ? WHERE collection = ? AND id = ?', [await bump('seq', d), by, collection, id]);
   };
 
-  // ---- Login throttling: 10 failures per address in 15 minutes, kept in the database (Netlify runs many instances) ----
-  const tooManyFailures = async (ip: string) =>
-    Number((await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM login_failures WHERE ip = ? AND at > ?', [ip, Date.now() - 15 * 60_000]))?.n ?? 0) >= 10;
-  const recordFailure = async (ip: string) => {
+  // ---- Login throttling, per 15 minutes: 10 attempts per address, 50 per username; kept in the database (Netlify runs many instances) ----
+  const attempts = async (key: string) =>
+    Number((await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM login_failures WHERE ip = ? AND at > ?', [key, Date.now() - 15 * 60_000]))?.n ?? 0);
+  /** Counts the attempt before the password is checked, so requests sent all together cannot slip past the limit. */
+  const throttle = async (limits: [key: string, max: number][]) => {
+    const refuse = () => new HttpError(429, 'Troppi tentativi sbagliati. Riprova fra 15 minuti.');
+    for (const [key, max] of limits) if ((await attempts(key)) >= max) throw refuse();
     await db.run('DELETE FROM login_failures WHERE at < ?', [Date.now() - 15 * 60_000]);
-    await db.run('INSERT INTO login_failures (ip, at) VALUES (?, ?)', [ip, Date.now()]);
+    for (const [key] of limits) await db.run('INSERT INTO login_failures (ip, at) VALUES (?, ?)', [key, Date.now()]);
+    for (const [key, max] of limits) if ((await attempts(key)) > max) throw refuse();
   };
 
   type User = { id: string; username: string; employee_id: string; admin: number; role: string };
@@ -188,17 +206,19 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
     for (const r of rows) owner.set(`${r.collection}:${r.id}`, (JSON.parse(r.data) as Rec).ownerId ?? '');
     return owner;
   };
-  /** The deal or lead a record belongs to, if any. */
-  const parentOf = (collection: string, d: Rec): string | null => {
-    if (collection === 'activities' && d.leadId) return `leads:${d.leadId}`;
-    if (collection === 'activities' || collection === 'invoices') return d.dealId ? `deals:${d.dealId}` : null;
-    if ((collection === 'timeline' || collection === 'docs') && (d.ownerType === 'deal' || d.ownerType === 'lead')) return `${d.ownerType}s:${d.ownerId}`;
-    return null;
+  /** The deals and leads a record belongs to, if any. */
+  const parentsOf = (collection: string, d: Rec): string[] => {
+    if (collection === 'activities' || collection === 'invoices') return [...(d.leadId ? [`leads:${d.leadId}`] : []), ...(d.dealId ? [`deals:${d.dealId}`] : [])];
+    if ((collection === 'timeline' || collection === 'docs') && (d.ownerType === 'deal' || d.ownerType === 'lead')) return [`${d.ownerType}s:${d.ownerId}`];
+    if (collection === 'feed') {
+      const link = d.link as { type?: unknown; id?: unknown } | undefined;
+      return link?.type === 'deal' ? [`deals:${link.id}`] : [];
+    }
+    return [];
   };
   const visibleTo = (emp: string, owner: Map<string, string>) => (collection: string, d: Rec) => {
     if (collection === 'deals' || collection === 'leads') return d.ownerId === emp;
-    const parent = parentOf(collection, d);
-    return parent === null || !owner.has(parent) || owner.get(parent) === emp;
+    return parentsOf(collection, d).every(p => owner.get(p) === emp); // left over from a deleted deal: not theirs either
   };
 
   /** Chat messages: the general channel ("tutti") for everyone, direct messages only for sender and recipient. */
@@ -236,7 +256,8 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
     return out;
   };
 
-  async function restore(backup: Backup, by: string, user: User) {
+  /** A backup's content as rows ready to be written: old shapes converted, missing required fields filled in. */
+  function convertBackup(backup: Backup) {
     const raw = (key: string) => (backup.data[`affari.${key}`] ? JSON.parse(backup.data[`affari.${key}`]) : undefined);
     // Old browser backups use the earlier data shapes: convert once here, so clients never have to.
     const md = migrateDeals(raw('deals') ?? [], raw('clients') ?? []);
@@ -251,30 +272,37 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
     const settings = raw('settings');
     if (settings) delete settings.meId; // who you are now comes from the login
     const whole: Record<string, unknown> = { stages: raw('stages') && refreshStageColors(raw('stages') as Stage[]), pipelines: raw('pipelines'), rules: raw('rules'), settings, fields: raw('fields'), lists: raw('lists') };
-    const fileList = backup.files.filter(f => ID_RE.test(f.id));
+    for (const [c, list] of Object.entries(rows)) {
+      rows[c] = (list as { id?: unknown }[])
+        .filter(item => item && typeof item.id === 'string' && ID_RE.test(item.id))
+        .map(item => ({ ...item, ...Object.fromEntries(lacking(c, item)) }));
+    }
+    return { rows: rows as Record<string, { id: string }[]>, whole, fileList: backup.files.filter(f => ID_RE.test(f.id)) };
+  }
 
+  async function restore({ rows, whole, fileList }: ReturnType<typeof convertBackup>, by: string, user: User) {
     // The person restoring keeps a matching employee: the one with the same name in the backup (moving to a new server), or their current one.
     const myEmployee = (await db.get<{ data: string }>("SELECT data FROM records WHERE collection = 'employees' AND id = ? AND deleted = 0", [user.employee_id]))?.data;
     const me = myEmployee ? (JSON.parse(myEmployee) as { id: string; name: string }) : null;
     const employees = rows.employees as { id: string; name: string }[];
-    const sameName = me && employees.find(e => e.name?.trim().toLowerCase() === me.name.trim().toLowerCase());
+    const sameName = me && employees.find(e => e.name.trim().toLowerCase() === me.name.trim().toLowerCase());
     if (me && !sameName && !employees.some(e => e.id === me.id)) employees.push(me);
 
-    await db.tx(async d => {
+    // Documents first in, last out: stopped at any point, every record still finds its document.
+    for (const f of fileList) await files.put(f.id, Buffer.from(f.data, 'base64'));
+    const replaced = await db.tx(async d => {
+      const old = await d.all<{ id: string }>('SELECT id FROM files');
       await d.run('DELETE FROM records');
       await d.run('DELETE FROM files');
-      for (const [c, list] of Object.entries(rows)) {
-        for (const item of list as { id?: unknown }[]) {
-          if (item && typeof item.id === 'string' && ID_RE.test(item.id)) await writeRecord(d, c, item.id, item, by);
-        }
-      }
+      for (const [c, list] of Object.entries(rows)) for (const item of list) await writeRecord(d, c, item.id, item, by);
       for (const [c, value] of Object.entries(whole)) if (value !== undefined) await writeRecord(d, c, 'all', { id: 'all', value }, by);
       for (const f of fileList) await d.run('INSERT INTO files (id, type, size) VALUES (?, ?, ?)', [f.id, f.type, Buffer.byteLength(f.data, 'base64')]);
       if (sameName) await d.run('UPDATE users SET employee_id = ? WHERE id = ?', [sameName.id, user.id]);
       await setMeta('epoch', randomUUID(), d); // every open browser reloads on its next poll
+      return old;
     });
-    await files.clear();
-    for (const f of fileList) await files.put(f.id, Buffer.from(f.data, 'base64'));
+    const kept = new Set(fileList.map(f => f.id));
+    await Promise.all(replaced.filter(f => !kept.has(f.id)).map(f => files.delete(f.id)));
   }
 
   /** The backup as a stream: documents are added one at a time instead of all held in memory. */
@@ -324,9 +352,15 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
   }
   /** Every restore first keeps a copy of what it replaces, and is written to the log. */
   async function restoreSafely(backup: Backup, by: string, user: User, from: string) {
+    let content: ReturnType<typeof convertBackup>;
+    try {
+      content = convertBackup(backup);
+    } catch {
+      throw new HttpError(400, 'Il contenuto del backup è danneggiato.');
+    }
     await beforeRestore?.();
     const kept = await snapshot('prima-del-ripristino');
-    await restore(backup, by, user);
+    await restore(content, by, user);
     await audit(user.username, 'ripristino', '', '', `${from}; stato precedente salvato in ${kept}`);
   }
   /** Run once a day: today's copy (if not made yet), and log lines older than a year removed. */
@@ -371,15 +405,15 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       return json(200, { ok: true }, { 'Set-Cookie': await startSession(req, userId) });
     }
     if (p === '/api/login' && method === 'POST') {
-      if (await tooManyFailures(ip)) throw new HttpError(429, 'Troppi tentativi sbagliati. Riprova fra 15 minuti.');
       const { username, password } = await readJson(req);
+      const account = `utente:${String(username).toLowerCase().slice(0, 40)}`;
+      await throttle([[ip, 10], [account, 50]]);
       const u = typeof username === 'string' ? await db.get<{ id: string; pass: string }>('SELECT id, pass FROM users WHERE lower(username) = lower(?)', [username]) : undefined;
       if (!u || typeof password !== 'string' || !verifyPassword(password, u.pass)) {
-        await recordFailure(ip);
         await audit(typeof username === 'string' ? username : '', 'accesso fallito', '', '', `da ${ip}`);
         throw new HttpError(401, 'Nome utente o password sbagliati.');
       }
-      await db.run('DELETE FROM login_failures WHERE ip = ?', [ip]);
+      await db.run('DELETE FROM login_failures WHERE ip IN (?, ?)', [ip, account]);
       await audit(username, 'accesso', '', '', `da ${ip}`);
       return json(200, { ok: true }, { 'Set-Cookie': await startSession(req, u.id) });
     }
@@ -399,6 +433,7 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       if (typeof current !== 'string' || !verifyPassword(current, row.pass)) throw new HttpError(400, 'La password attuale non è corretta.');
       if (!validPassword(password)) throw new HttpError(400, 'La nuova password deve avere almeno 8 caratteri.');
       await db.run('UPDATE users SET pass = ? WHERE id = ?', [hashPassword(password), user.id]);
+      await db.run('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?', [user.id, sha256(tokenOf(req)!)]); // the other devices must log in again
       await audit(user.username, 'password cambiata');
       return json(200, { ok: true });
     }
@@ -436,6 +471,10 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       if (!Array.isArray(upserts) || !Array.isArray(deletes)) throw new HttpError(400, 'Formato non valido.');
       for (const u of upserts) if (!u || typeof u !== 'object' || Array.isArray(u) || typeof u.id !== 'string' || !ID_RE.test(u.id)) throw new HttpError(400, 'Record non valido.');
       for (const d of deletes) if (typeof d !== 'string' || !ID_RE.test(d)) throw new HttpError(400, 'Identificativo non valido.');
+      for (const u of upserts) {
+        const missing = lacking(collection, u).map(([k]) => k);
+        if (missing.length) throw new HttpError(400, `Record incompleto: mancano ${missing.join(', ')}.`);
+      }
       const role = roleOf(user);
       const current = async (id: string) => {
         const r = await db.get<{ data: string }>('SELECT data FROM records WHERE collection = ? AND id = ? AND deleted = 0', [collection, id]);
@@ -456,31 +495,47 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       if (role === 'propri') {
         const owner = await ownership();
         const emp = user.employee_id;
+        if (!PROPRI_WRITES.has(collection)) throw new HttpError(403, 'Il tuo accesso non permette di modificare questa sezione.');
+        const contact = collection === 'clients' || collection === 'companies';
         // A record may be written only if it stays theirs and, when it hangs off a deal or lead, that one is theirs (or not saved yet).
         const mine = (d: Rec) => {
           if (collection === 'deals' || collection === 'leads') return d.ownerId === emp;
-          const parent = parentOf(collection, d);
-          return parent === null || !owner.has(parent) || owner.get(parent) === emp;
+          if (collection === 'employees') return d.id === emp;
+          if (collection === 'invoices' && !d.dealId) return false;
+          if (collection === 'feed') return true;
+          return parentsOf(collection, d).every(p => !owner.has(p) || owner.get(p) === emp);
         };
         for (const u of upserts as Rec[]) {
           const before = await current(u.id);
-          if (!mine(u) || (before && !mine(before))) throw new HttpError(403, 'Puoi modificare solo gli affari e i lead di cui sei responsabile.');
+          // Deleting one's own deal leaves its invoices in place, without the link.
+          const unlinked = collection === 'invoices' && before?.dealId && !u.dealId;
+          if ((!unlinked && !mine(u)) || (before && !mine(before))) throw new HttpError(403, 'Puoi modificare solo gli affari e i lead di cui sei responsabile, e ciò che è collegato a loro.');
+          if (contact && before && before.ownerId !== emp && (u.ownerId ?? '') !== (before.ownerId ?? '')) throw new HttpError(403, "Non puoi cambiare il responsabile di un contatto o di un'azienda non tua.");
         }
         for (const id of deletes as string[]) {
           const before = await current(id);
+          if (before && contact && before.ownerId !== emp) throw new HttpError(403, 'Puoi eliminare solo i contatti e le aziende di cui sei responsabile.');
+          if (before && collection === 'employees') throw new HttpError(403, 'Il tuo accesso non permette di eliminare dipendenti.');
           if (before && !mine(before)) throw new HttpError(403, 'Puoi eliminare solo gli affari e i lead di cui sei responsabile.');
         }
       }
       const log = !UNLOGGED.has(collection);
       await db.tx(async d => {
         const before = async (id: string) => (await d.get<{ data: string }>('SELECT data FROM records WHERE collection = ? AND id = ? AND deleted = 0', [collection, id]))?.data;
-        for (const u of upserts) {
+        for (const u of upserts as Rec[]) {
           const old = log ? await before(u.id) : undefined;
+          if (collection === 'invoices' && old) {
+            const o = JSON.parse(old) as Rec;
+            const changed = [...new Set([...Object.keys(o), ...Object.keys(u)])].filter(k => JSON.stringify(o[k]) !== JSON.stringify(u[k]));
+            const allowed = (k: string) => ISSUED_EDITABLE.has(k) && (k !== 'dealId' || !u.dealId) && (k !== 'status' || u.status === 'annullata');
+            if (o.status !== 'bozza' && !changed.every(allowed)) throw new HttpError(403, "Una fattura emessa non si modifica: annullala e creane un'altra.");
+          }
           await writeRecord(d, collection, u.id, u, clientId);
           if (log && old !== JSON.stringify(u)) await audit(user.username, old ? 'modifica' : 'crea', collection, u.id, labelOf(u), d);
         }
         for (const x of deletes) {
           const old = log ? await before(x) : undefined;
+          if (collection === 'invoices' && old && JSON.parse(old).status !== 'bozza') throw new HttpError(403, 'Una fattura emessa non si elimina: puoi solo annullarla.');
           await deleteRecord(d, collection, x, clientId);
           if (old) await audit(user.username, 'elimina', collection, x, labelOf(JSON.parse(old)), d);
         }
@@ -501,7 +556,13 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
     if (fileMatch) {
       const id = fileMatch[1];
       if ((method === 'PUT' || method === 'DELETE') && roleOf(user) === 'lettura') throw new HttpError(403, 'Il tuo accesso è in sola lettura.');
+      // A file and its "docs" record share the id: "propri" users reach only the files of documents they may see.
+      const doc = await db.get<{ data: string }>("SELECT data FROM records WHERE collection = 'docs' AND id = ? AND deleted = 0", [id]);
+      const docData = doc ? (JSON.parse(doc.data) as Rec) : null;
+      if (roleOf(user) === 'propri' && (docData ? !visibleTo(user.employee_id, await ownership())('docs', docData) : method !== 'PUT')) throw new HttpError(404, 'File non trovato.');
       if (method === 'PUT') {
+        // Documents never change: a new version is a new document.
+        if (await db.get('SELECT 1 AS x FROM files WHERE id = ?', [id])) throw new HttpError(409, 'Esiste già un documento con questo identificativo.');
         const body = await readBody(req, maxFile);
         const type = (req.headers.get('content-type') ?? 'application/octet-stream').slice(0, 120);
         await files.put(id, body);
@@ -511,6 +572,7 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       if (method === 'DELETE') {
         await files.delete(id);
         await db.run('DELETE FROM files WHERE id = ?', [id]);
+        await audit(user.username, 'file eliminato', 'docs', id, labelOf(docData));
         return json(200, { ok: true });
       }
       if (method === 'GET') {
@@ -555,30 +617,39 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       await audit(user.username, 'utente creato', 'users', '', `${username} (${role})`);
       return json(200, { ok: true });
     }
+    // Checked again inside the transaction: two administrators removing each other at once must not leave none.
+    const stillAdmin = async (d: Db) => {
+      if (!Number((await d.get<{ admin: number }>('SELECT admin FROM users WHERE id = ?', [user.id]))?.admin)) throw new HttpError(403, 'Serve un account amministratore.');
+    };
     const userMatch = /^\/api\/admin\/users\/([\w-]{1,64})$/.exec(p);
     if (userMatch && method === 'PATCH') {
       const body = await readJson(req);
       const { password } = body;
       const role: Role | undefined = ROLES.includes(body.role) ? body.role : body.admin === undefined ? undefined : body.admin ? 'admin' : 'completo';
-      if (password !== undefined) {
-        if (!validPassword(password)) throw new HttpError(400, 'La password deve avere almeno 8 caratteri.');
-        await db.run('UPDATE users SET pass = ? WHERE id = ?', [hashPassword(password), userMatch[1]]);
-        await db.run('DELETE FROM sessions WHERE user_id = ?', [userMatch[1]]); // a reset logs that person out everywhere
-      }
-      if (role !== undefined) {
-        if (userMatch[1] === user.id && role !== 'admin') throw new HttpError(400, 'Non puoi togliere a te stesso i permessi di amministratore.');
-        await db.run('UPDATE users SET admin = ?, role = ? WHERE id = ?', [role === 'admin' ? 1 : 0, role, userMatch[1]]);
-      }
-      const who = (await db.get<{ username: string }>('SELECT username FROM users WHERE id = ?', [userMatch[1]]))?.username ?? userMatch[1];
-      await audit(user.username, 'utente modificato', 'users', '', [who, password !== undefined && 'nuova password', role].filter(Boolean).join(', '));
+      if (password !== undefined && !validPassword(password)) throw new HttpError(400, 'La password deve avere almeno 8 caratteri.');
+      if (userMatch[1] === user.id && role !== undefined && role !== 'admin') throw new HttpError(400, 'Non puoi togliere a te stesso i permessi di amministratore.');
+      const pass = password === undefined ? null : hashPassword(password);
+      await db.tx(async d => {
+        await stillAdmin(d);
+        if (pass) {
+          await d.run('UPDATE users SET pass = ? WHERE id = ?', [pass, userMatch[1]]);
+          await d.run('DELETE FROM sessions WHERE user_id = ?', [userMatch[1]]); // a reset logs that person out everywhere
+        }
+        if (role !== undefined) await d.run('UPDATE users SET admin = ?, role = ? WHERE id = ?', [role === 'admin' ? 1 : 0, role, userMatch[1]]);
+        const who = (await d.get<{ username: string }>('SELECT username FROM users WHERE id = ?', [userMatch[1]]))?.username ?? userMatch[1];
+        await audit(user.username, 'utente modificato', 'users', '', [who, pass && 'nuova password', role].filter(Boolean).join(', '), d);
+      });
       return json(200, { ok: true });
     }
     if (userMatch && method === 'DELETE') {
       if (userMatch[1] === user.id) throw new HttpError(400, 'Non puoi eliminare il tuo account.');
-      const who = (await db.get<{ username: string }>('SELECT username FROM users WHERE id = ?', [userMatch[1]]))?.username ?? userMatch[1];
-      await db.run('DELETE FROM sessions WHERE user_id = ?', [userMatch[1]]);
-      await db.run('DELETE FROM users WHERE id = ?', [userMatch[1]]);
-      await audit(user.username, 'utente eliminato', 'users', '', who);
+      await db.tx(async d => {
+        await stillAdmin(d);
+        const who = (await d.get<{ username: string }>('SELECT username FROM users WHERE id = ?', [userMatch[1]]))?.username ?? userMatch[1];
+        await d.run('DELETE FROM sessions WHERE user_id = ?', [userMatch[1]]);
+        await d.run('DELETE FROM users WHERE id = ?', [userMatch[1]]);
+        await audit(user.username, 'utente eliminato', 'users', '', who, d);
+      });
       return json(200, { ok: true });
     }
     if (p === '/api/admin/marketing' && method === 'GET') {

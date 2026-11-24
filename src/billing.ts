@@ -130,6 +130,6 @@ export const ROLE_LABELS: Record<Role, string> = {
 export const ROLE_HELP: Record<Role, string> = {
   admin: 'Vede e modifica tutto; gestisce utenti, backup, pipeline, regole, campi e impostazioni.',
   completo: 'Vede e modifica tutti i dati; non gestisce utenti e impostazioni.',
-  propri: 'Vede e modifica solo gli affari e i lead di cui è responsabile; contatti, aziende e progetti restano visibili a tutti.',
+  propri: 'Vede e modifica solo gli affari e i lead di cui è responsabile; contatti, aziende e progetti restano visibili a tutti. Elimina solo i contatti e le aziende di cui è responsabile; non modifica dipendenti, prodotti, flussi, modelli, risorse e fatture senza affare.',
   lettura: 'Vede tutto ma non può modificare nulla.',
 };

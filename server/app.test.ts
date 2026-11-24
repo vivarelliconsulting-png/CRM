@@ -92,7 +92,10 @@ try {
   assert.equal((await call('/api/admin/users', { cookie: sara })).status, 403);
   assert.equal((await call('/api/admin/backup', { cookie: sara })).status, 403);
   assert.equal((await call('/api/me/password', { method: 'POST', cookie: sara, body: { current: 'sbagliata', password: 'nuova-password' } })).status, 400);
+  const saraElsewhere = (await call('/api/login', { method: 'POST', body: { username: 'sara', password: 'password-sara' } })).cookie!;
   assert.equal((await call('/api/me/password', { method: 'POST', cookie: sara, body: { current: 'password-sara', password: 'nuova-password' } })).status, 200);
+  assert.equal((await call('/api/me', { cookie: sara })).status, 200);
+  assert.equal((await call('/api/me', { cookie: saraElsewhere })).status, 401, 'other devices are logged out');
   assert.equal((await call('/api/login', { method: 'POST', body: { username: 'sara', password: 'nuova-password' } })).status, 200);
 
   // Admin resets Sara's password: her sessions end.
@@ -105,13 +108,26 @@ try {
   assert.equal((await call('/api/me', { cookie: admin })).json.role, 'admin');
   await call('/api/admin/users', { method: 'POST', cookie: admin, body: { username: 'piero', password: 'password-piero', employeeId: 'e3', role: 'propri' } });
   await call('/api/admin/users', { method: 'POST', cookie: admin, body: { username: 'lino', password: 'password-lino', employeeId: 'e4', role: 'lettura' } });
-  const seed = (collection: string, upserts: unknown[]) => call('/api/sync', { method: 'POST', cookie: admin, body: { collection, upserts } });
+  // Records are sent with every required field, as the pages do.
+  const FULL: Record<string, object> = {
+    deals: { title: '', items: [] }, leads: { title: '' }, activities: { due: '' }, timeline: { text: '' }, docs: { name: '' }, feed: { text: '' },
+    invoices: { date: '', dueDate: '', items: [], payments: [], status: 'bozza' },
+  };
+  const full = (collection: string, upserts: unknown[] = []) => upserts.map(u => ({ ...FULL[collection], ...(u as object) }));
+  const seed = async (collection: string, upserts: unknown[]) =>
+    assert.equal((await call('/api/sync', { method: 'POST', cookie: admin, body: { collection, upserts: full(collection, upserts) } })).status, 200);
   await seed('deals', [{ id: 'mine', title: 'Suo', ownerId: 'e3' }, { id: 'other', title: 'Altrui', ownerId: 'e9' }]);
   await seed('leads', [{ id: 'l-mine', ownerId: 'e3' }, { id: 'l-other', ownerId: 'e9' }]);
   await seed('activities', [{ id: 'a-mine', dealId: 'mine' }, { id: 'a-other', dealId: 'other' }]);
   await seed('timeline', [{ id: 't-other', ownerType: 'deal', ownerId: 'other' }, { id: 't-client', ownerType: 'client', ownerId: 'c1' }]);
   await seed('invoices', [{ id: 'i-other', dealId: 'other' }, { id: 'i-free', dealId: '' }]);
-  await seed('clients', [{ id: 'c1', name: 'Visibile a tutti' }]);
+  await seed('clients', [{ id: 'c1', name: 'Visibile a tutti' }, { id: 'c-piero', name: 'Suo', ownerId: 'e3' }]);
+  await seed('docs', [{ id: 'f-other', ownerType: 'deal', ownerId: 'other' }, { id: 'f-mine', ownerType: 'deal', ownerId: 'mine' }]);
+  for (const id of ['f-other', 'f-mine']) assert.equal((await call(`/api/files/${id}`, { method: 'PUT', cookie: admin, raw: 'riservato', type: 'text/plain' })).status, 200);
+  await seed('feed', [{ id: 'fe-other', link: { type: 'deal', id: 'other' } }, { id: 'fe-mine', link: { type: 'deal', id: 'mine' } }, { id: 'fe-post' }]);
+  await seed('employees', [{ id: 'e3', name: 'Piero' }, { id: 'e9', name: 'Altro' }]);
+  await seed('invoices', [{ id: 'i-issued', dealId: 'mine', status: 'emessa', number: '7' }, { id: 'i-draft', dealId: 'mine' }]);
+  await seed('activities', [{ id: 'a-orphan', dealId: 'eliminato' }]);
 
   const piero = (await call('/api/login', { method: 'POST', body: { username: 'piero', password: 'password-piero' } })).cookie!;
   assert.equal((await call('/api/me', { cookie: piero })).json.role, 'propri');
@@ -120,9 +136,49 @@ try {
   assert.deepEqual(pv.leads.map((d: any) => d.id), ['l-mine']);
   assert.deepEqual(pv.activities.map((d: any) => d.id), ['a-mine']);
   assert.deepEqual(pv.timeline.map((d: any) => d.id), ['t-client']);
-  assert.deepEqual(pv.invoices.map((d: any) => d.id), ['i-free']);
+  assert.deepEqual(pv.invoices.map((d: any) => d.id), ['i-free', 'i-issued', 'i-draft']);
+  assert.deepEqual(pv.docs.map((d: any) => d.id), ['f-mine']);
+  assert.deepEqual(pv.feed.map((d: any) => d.id), ['fe-mine', 'fe-post']);
   assert.ok(pv.clients.some((c: any) => c.id === 'c1'), 'contacts stay visible');
-  const syncAs = (cookie: string, collection: string, body: object) => call('/api/sync', { method: 'POST', cookie, body: { collection, ...body } });
+  const syncAs = (cookie: string, collection: string, body: { upserts?: unknown[]; deletes?: string[] }) =>
+    call('/api/sync', { method: 'POST', cookie, body: { collection, ...body, upserts: full(collection, body.upserts) } });
+  // Documents of a colleague's deal cannot be read, replaced or deleted; nobody overwrites a stored document.
+  assert.equal((await call('/api/files/f-other', { cookie: piero })).status, 404);
+  assert.equal((await call('/api/files/f-other', { method: 'PUT', cookie: piero, raw: 'x', type: 'text/plain' })).status, 404);
+  assert.equal((await call('/api/files/f-other', { method: 'DELETE', cookie: piero })).status, 404);
+  assert.equal((await call('/api/files/f-other', { cookie: admin })).text, 'riservato');
+  assert.equal((await call('/api/files/f-mine', { cookie: piero })).text, 'riservato');
+  assert.equal((await call('/api/files/f-mine', { method: 'PUT', cookie: piero, raw: 'x', type: 'text/plain' })).status, 409);
+  assert.equal((await call('/api/files/f-new', { method: 'PUT', cookie: piero, raw: 'x', type: 'text/plain' })).status, 200);
+  assert.equal((await call('/api/files/f-mine', { method: 'DELETE', cookie: piero })).status, 200);
+  assert.equal((await call('/api/admin/log?q=file%20eliminato', { cookie: admin })).json[0].id, 'f-mine');
+  // What "propri" may write: not employees (their own card yes), products, flows; contacts are deleted only by their owner.
+  assert.equal((await syncAs(piero, 'employees', { deletes: ['e9'] })).status, 403);
+  assert.equal((await syncAs(piero, 'employees', { upserts: [{ id: 'e9', name: 'x' }] })).status, 403);
+  assert.equal((await syncAs(piero, 'employees', { upserts: [{ id: 'e3', name: 'Piero', phone: '1' }] })).status, 200);
+  for (const c of ['products', 'flows', 'templates', 'resources']) assert.equal((await syncAs(piero, c, { upserts: [{ id: 'x', name: 'x' }] })).status, 403);
+  assert.equal((await syncAs(piero, 'clients', { deletes: ['c1'] })).status, 403);
+  assert.equal((await syncAs(piero, 'clients', { upserts: [{ id: 'c1', name: 'Preso', ownerId: 'e3' }] })).status, 403, 'cannot take a contact over');
+  assert.equal((await syncAs(piero, 'clients', { upserts: [{ id: 'c1', name: 'Visibile a tutti', phone: '055' }] })).status, 200);
+  assert.equal((await syncAs(piero, 'clients', { deletes: ['c-piero'] })).status, 200);
+  assert.equal((await syncAs(piero, 'activities', { upserts: [{ id: 'a-two', leadId: 'mai-esistito', dealId: 'other' }] })).status, 403, 'every parent counts');
+  // Invoices: "propri" only with their deal; once issued only payments, notes, cancelling and unlinking; never deleted.
+  assert.equal((await syncAs(piero, 'invoices', { upserts: [{ id: 'i-free', notes: 'x' }] })).status, 403);
+  assert.equal((await syncAs(piero, 'invoices', { upserts: [{ id: 'i-new', dealId: '' }] })).status, 403);
+  const issued = { id: 'i-issued', dealId: 'mine', status: 'emessa', number: '7' };
+  for (const change of [{ number: '8' }, { status: 'bozza' }, { items: [{ qty: 1 }] }, { dealId: 'other' }]) {
+    assert.equal((await syncAs(admin, 'invoices', { upserts: [{ ...issued, ...change }] })).status, 403, JSON.stringify(change));
+  }
+  assert.equal((await syncAs(admin, 'invoices', { deletes: ['i-issued'] })).status, 403);
+  assert.equal((await syncAs(piero, 'invoices', { upserts: [{ ...issued, payments: [{ id: 'p1', amount: 1 }], notes: 'ok' }] })).status, 200);
+  assert.equal((await syncAs(piero, 'invoices', { upserts: [{ ...issued, payments: [], dealId: '', status: 'annullata' }] })).status, 200);
+  assert.equal((await syncAs(admin, 'invoices', { upserts: [{ ...issued, dealId: '' }] })).status, 403, 'a cancelled invoice stays cancelled');
+  assert.equal((await syncAs(piero, 'invoices', { upserts: [{ id: 'i-draft', dealId: 'mine', status: 'emessa', number: '9' }] })).status, 200, 'a draft can be issued');
+  assert.equal((await syncAs(admin, 'invoices', { deletes: ['i-other'] })).status, 200, 'a draft can be deleted');
+  // Records the pages could not show are refused.
+  for (const bad of [{ id: 'x', status: 'emessa', dueDate: '2026-01-01' }, { id: 'x', date: '', dueDate: '', items: [null], payments: [] }]) {
+    assert.equal((await call('/api/sync', { method: 'POST', cookie: admin, body: { collection: 'invoices', upserts: [bad] } })).status, 400);
+  }
   assert.equal((await syncAs(piero, 'deals', { upserts: [{ id: 'mine', title: 'Rinominato', ownerId: 'e3' }] })).status, 200);
   assert.equal((await syncAs(piero, 'deals', { upserts: [{ id: 'nuovo-suo', title: 'Nuovo', ownerId: 'e3' }] })).status, 200);
   assert.equal((await syncAs(piero, 'deals', { upserts: [{ id: 'other', title: 'Rubato', ownerId: 'e3' }] })).status, 403, 'cannot take over a colleague deal');
@@ -213,7 +269,7 @@ try {
   // Backup, then restore an old-format browser backup: data is converted and every client is told to reload.
   const backup = (await call('/api/admin/backup', { cookie: admin })).json;
   assert.equal(backup.app, 'crm-affari');
-  assert.equal(backup.files.length, 2);
+  assert.equal(backup.files.length, 4);
   const epochBefore = (await call('/api/changes?since=0', { cookie: admin })).json.epoch;
   const old = {
     ...backup,

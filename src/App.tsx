@@ -119,6 +119,14 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
   const [printInvoiceId, setPrintInvoiceId] = useState<string | null>(null);
   const [fieldsOpen, setFieldsOpen] = useState(false);
   const isAdmin = user.role === 'admin';
+  /** For "propri" users the server refuses some changes: stop here, before the related records are touched. */
+  const refused = (allowed: boolean, message: string) => {
+    if (user.role !== 'propri' || allowed) return false;
+    alert(message);
+    return true;
+  };
+  const NOT_ALLOWED = 'Il tuo accesso non permette di modificare questa sezione.';
+  const NEEDS_DEAL = 'Collega la fattura a un affare di cui sei responsabile.';
   const [rules, setRules] = useSyncedValue<Rule[]>('rules', whole('rules', []));
   const [settings, setSettings] = useSyncedValue<Settings>('settings', { ...DEFAULT_SETTINGS, ...whole<Partial<Settings>>('settings', {}) });
   const syncStatus = useSyncStatus();
@@ -377,6 +385,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
     setClientEdit(null);
   };
   const deleteClients = (ids: string[]) => {
+    if (refused(clients.every(c => !ids.includes(c.id) || c.ownerId === user.employeeId), 'Puoi eliminare solo i contatti di cui sei responsabile.')) return;
     const gone = new Set(ids);
     setClients(prev => prev.filter(c => !gone.has(c.id)));
     setProjects(prev => prev.map(p => (gone.has(p.clientId) ? { ...p, clientId: '' } : p)));
@@ -385,6 +394,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
     setClientEdit(null);
   };
   const deleteCompanies = (ids: string[]) => {
+    if (refused(companies.every(c => !ids.includes(c.id) || c.ownerId === user.employeeId), 'Puoi eliminare solo le aziende di cui sei responsabile.')) return;
     const gone = new Set(ids);
     setCompanies(prev => prev.filter(c => !gone.has(c.id)));
     setTimeline(prev => prev.filter(t => !(t.ownerType === 'company' && gone.has(t.ownerId))));
@@ -451,6 +461,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
     setInvoiceEdit({ item: deal ? invoiceFromDeal(deal, new Date()) : blankInvoice(new Date()), isNew: true });
   };
   const saveInvoice = (inv: Invoice, close = true) => {
+    if (refused(Boolean(inv.dealId), NEEDS_DEAL)) return;
     const before = invoices.find(i => i.id === inv.id);
     const collected = inv.payments.filter(p => !before?.payments.some(b => b.id === p.id)).reduce((t, p) => t + p.amount, 0);
     setInvoices(prev => upsert(prev, inv, true));
@@ -466,6 +477,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
     if (close) setInvoiceEdit(null);
   };
   const issueInvoice = async (inv: Invoice) => {
+    if (refused(Boolean(inv.dealId), NEEDS_DEAL)) return; // before a number is used up
     try {
       const { number } = await api<{ number: string }>('/api/invoice-number', { method: 'POST' });
       const issued: Invoice = { ...inv, number, status: 'emessa' };
@@ -519,6 +531,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
       if (!n) return meId;
       let e = staff.find(x => x.name.trim().toLowerCase() === n.toLowerCase());
       if (!e) {
+        if (user.role === 'propri') return meId; // may not add employees
         e = blankEmployee(n);
         staff.push(e);
         newStaff.push(e);
@@ -906,6 +919,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
             meId={meId}
             now={now}
             onSaveFlow={f => {
+              if (refused(false, NOT_ALLOWED)) return;
               let saved = f;
               if (f.projectId === NEW_PROJECT) {
                 const p: Project = { id: newId(), name: f.name, description: `Incarichi del flusso «${f.name}»`, clientId: '', dealId: '', deadline: '', createdAt: Date.now() };
@@ -933,6 +947,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
             onSaveBooking={b => setBookings(prev => upsert(prev, b))}
             onDeleteBooking={id => setBookings(prev => prev.filter(b => b.id !== id))}
             onSaveResources={(list, removed) => {
+              if (refused(false, NOT_ALLOWED)) return;
               setResources(list);
               if (removed.length) setBookings(prev => prev.filter(b => !removed.includes(b.resourceId)));
             }}
@@ -1435,6 +1450,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
             if (employeeEdit.isNew) setEmployeeEdit(null);
           }}
           onDelete={id => {
+            if (refused(false, NOT_ALLOWED)) return;
             setEmployees(prev => prev.filter(e => e.id !== id));
             setDeals(prev => prev.map(d => (d.ownerId === id ? { ...d, ownerId: '' } : d)));
             setTasks(prev => prev.map(t => (t.assigneeId === id ? { ...t, assigneeId: '' } : t)));

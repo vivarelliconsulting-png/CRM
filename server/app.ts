@@ -53,9 +53,6 @@ function folderFiles(dir: string): Files {
     put: async (id, body) => fs.writeFileSync(path.join(dir, id), body),
     get: async id => (fs.existsSync(path.join(dir, id)) ? fs.readFileSync(path.join(dir, id)) : null),
     delete: async id => fs.rmSync(path.join(dir, id), { force: true }),
-    clear: async () => {
-      for (const name of fs.readdirSync(dir)) fs.rmSync(path.join(dir, name), { force: true });
-    },
   };
 }
 

@@ -12,7 +12,6 @@ const files: Files = {
   put: async (id, b) => void stored.set(id, b),
   get: async id => stored.get(id) ?? null,
   delete: async id => void stored.delete(id),
-  clear: async () => stored.clear(),
 };
 const copies = new Map<string, Uint8Array>();
 const backups: Backups = {
@@ -53,6 +52,28 @@ try {
   for (let i = 0; i < 10; i++) assert.equal((await call('/api/login', { method: 'POST', ip: '9.9.9.9', body: { username: 'admin', password: 'no' } })).status, 401);
   assert.equal((await call('/api/login', { method: 'POST', ip: '9.9.9.9', body: { username: 'admin', password: 'password-lunga' } })).status, 429);
 
+  // Attempts sent all together, or from many addresses on one username, do not slip past the limit.
+  const wrong = (ip: string) => call('/api/login', { method: 'POST', ip, body: { username: 'nessuno', password: 'no' } });
+  const burst = await Promise.all(Array.from({ length: 40 }, () => wrong('8.8.8.8')));
+  assert.ok(burst.filter(r => r.status === 401).length <= 10);
+  const spread = await Promise.all(Array.from({ length: 60 }, (_, i) => wrong(`7.7.7.${i}`)));
+  assert.ok(spread.some(r => r.status === 429));
+  // A database error on the very first request does not block the instance.
+  let broken = true;
+  const pgDb = postgresDb(pool);
+  const flaky = createApi({ db: { ...pgDb, run: async (sql, p) => { if (broken) { broken = false; throw new Error('prova'); } return pgDb.run(sql, p); } }, files, backups, maxFile: 1, maxRestore: 1 });
+  const setupOn = async () => (await flaky(new Request('https://crm.example/api/setup'), { ip: '1.2.3.4', loopback: false })).status;
+  assert.deepEqual([await setupOn(), await setupOn()], [500, 200]);
+
+  // Two administrators removing each other at once: the one demoted just before the change is written is refused.
+  const { id: adminId } = (await call('/api/me', { cookie: admin })).json;
+  const demotedMeanwhile = createApi({ db: { ...pgDb, tx: async fn => { await pgDb.run('UPDATE users SET admin = 0 WHERE id = ?', [adminId]); return pgDb.tx(fn); } }, files, backups, maxFile: 1, maxRestore: 1 });
+  for (const method of ['PATCH', 'DELETE']) {
+    const req = new Request('https://crm.example/api/admin/users/altro-admin', { method, headers: { 'X-Requested-With': 'crm', Cookie: admin }, body: method === 'PATCH' ? '{"role":"completo"}' : undefined });
+    assert.equal((await demotedMeanwhile(req, { ip: '1.2.3.4', loopback: false })).status, 403);
+    await pgDb.run('UPDATE users SET admin = 1 WHERE id = ?', [adminId]);
+  }
+
   const me = (await call('/api/me', { cookie: admin })).json;
   assert.equal(me.admin, true);
   assert.equal(me.maxFile, 1024);
@@ -73,7 +94,7 @@ try {
   const nums = await Promise.all([1, 2, 3, 4, 5].map(() => call('/api/quote-number', { method: 'POST', cookie: admin })));
   assert.equal(new Set(nums.map(n => n.json.number)).size, 5);
   // Concurrent writers: every change shows up once, in seq order.
-  await Promise.all([1, 2, 3, 4, 5, 6].map(i => call('/api/sync', { method: 'POST', cookie: admin, body: { collection: 'tasks', upserts: [{ id: `t${i}`, title: `T${i}` }] } })));
+  await Promise.all([1, 2, 3, 4, 5, 6].map(i => call('/api/sync', { method: 'POST', cookie: admin, body: { collection: 'tasks', upserts: [{ id: `t${i}`, title: `T${i}`, due: '' }] } })));
   const tasks = (await call(`/api/changes?since=${ch.seq}`, { cookie: admin })).json.changes.filter((c: any) => c.collection === 'tasks');
   assert.equal(tasks.length, 6);
 
@@ -111,6 +132,21 @@ try {
   assert.notEqual((await call('/api/data', { cookie: admin })).json.collections.deals[0].title, 'Dal backup');
   assert.equal((await call('/api/admin/backups/..%2Fsecret.json/restore', { method: 'POST', cookie: admin })).status, 404);
   assert.equal((await call('/api/admin/backups', { cookie: sara })).status, 403);
+
+  // A restore that fails while writing documents leaves data and documents as they were.
+  const put = files.put;
+  files.put = async () => { throw new Error('prova'); };
+  assert.equal((await call('/api/admin/restore', { method: 'POST', cookie: admin, body: backup })).status, 500);
+  files.put = put;
+  assert.equal(new TextDecoder().decode(stored.get('f1')), 'ciao');
+  assert.notEqual((await call('/api/data', { cookie: admin })).json.collections.deals[0].title, 'Dal backup');
+  // Incomplete records in a backup are completed; content that is not a list is refused.
+  const withData = (data: object) => ({ ...backup, data: { ...backup.data, ...data } });
+  assert.equal((await call('/api/admin/restore', { method: 'POST', cookie: admin, body: withData({ 'affari.clients': '{}' }) })).status, 400);
+  assert.equal((await call('/api/admin/restore', { method: 'POST', cookie: admin, body: withData({ 'affari.products': '{}' }) })).status, 400);
+  assert.equal((await call('/api/admin/restore', { method: 'POST', cookie: admin, body: withData({ 'affari.invoices': '[{"id":"i1","status":"emessa","dueDate":"2026-01-01"}]' }) })).status, 200);
+  const filled = (await call('/api/data', { cookie: admin })).json.collections.invoices[0];
+  assert.deepEqual([filled.items, filled.payments, filled.dueDate], [[], [], '2026-01-01']);
 
   // Daily copy once per day; hand-made copies listed newest first.
   await api.daily();
