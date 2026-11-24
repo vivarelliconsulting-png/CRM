@@ -60,8 +60,8 @@ export function Login({ onDone }: { onDone: () => void }) {
               <input required autoFocus={!firstRun} autoComplete="username" autoCapitalize="none" value={form.username} onChange={e => setForm({ ...form, username: e.target.value.trim() })} className={input} />
             </label>
             <label className="block">
-              <span className="text-sm text-ink-2">Password{firstRun ? ' (almeno 8 caratteri)' : ''}</span>
-              <input required type="password" minLength={firstRun ? 8 : undefined} autoComplete={firstRun ? 'new-password' : 'current-password'} value={form.password} onChange={e => setForm({ ...form, password: e.target.value })} className={input} />
+              <span className="text-sm text-ink-2">Password{firstRun ? ' (almeno 12 caratteri)' : ''}</span>
+              <input required type="password" minLength={firstRun ? 12 : undefined} autoComplete={firstRun ? 'new-password' : 'current-password'} value={form.password} onChange={e => setForm({ ...form, password: e.target.value })} className={input} />
             </label>
             {error && <p role="alert" className="text-late font-semibold">{error}</p>}
             <button disabled={busy || !setup} className={`${primaryBtn} w-full justify-center h-11 disabled:opacity-60`}>

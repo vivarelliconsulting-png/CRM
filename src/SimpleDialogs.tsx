@@ -435,8 +435,8 @@ function PasswordSection() {
         <Field label="Password attuale" className="flex-1 min-w-48">
           <input type="password" autoComplete="current-password" required value={cur} onChange={e => setCur(e.target.value)} className={field} />
         </Field>
-        <Field label="Nuova password (almeno 8 caratteri)" className="flex-1 min-w-48">
-          <input type="password" autoComplete="new-password" required minLength={8} value={next} onChange={e => setNext(e.target.value)} className={field} />
+        <Field label="Nuova password (almeno 12 caratteri)" className="flex-1 min-w-48">
+          <input type="password" autoComplete="new-password" required minLength={12} value={next} onChange={e => setNext(e.target.value)} className={field} />
         </Field>
         <button className="h-10 px-3 rounded border border-line font-semibold text-ink-2 hover:bg-paper flex items-center gap-1.5">
           <KeyRound className="w-4 h-4" aria-hidden /> Cambia

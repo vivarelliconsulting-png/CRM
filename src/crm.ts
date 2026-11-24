@@ -317,7 +317,8 @@ export function topClients(deals: Deal[], companies: Company[], clients: Client[
 
 export function toCsv(rows: (string | number)[][]): string {
   const cell = (v: string | number) => {
-    const s = String(v ?? '');
+    // Text that a spreadsheet would run as a formula gets a leading apostrophe; phone numbers and amounts do not need it.
+    const s = String(v ?? '').replace(/^(?=[=@\t\r\n])|^(?=[+-](?![\d\s.,()/-]*$))/, "'");
     return /[";\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   return '﻿' + rows.map(r => r.map(cell).join(';')).join('\r\n');
@@ -351,7 +352,7 @@ export function parseCsv(text: string): string[][] {
   }
   row.push(cell);
   if (row.some(v => v.trim())) rows.push(row);
-  return rows;
+  return rows.map(r => r.map(v => v.replace(/^'(?=[=@+\t\r\n-])/, ''))); // the apostrophe added by toCsv
 }
 
 export interface CsvField {

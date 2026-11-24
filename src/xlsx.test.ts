@@ -59,6 +59,16 @@ assert.deepEqual(await readXlsx(book), [
   ['Rossi & Figli', '1234,5', '11/11/2026'],
   ['Bianchi', '', '09/12/2025'],
 ]);
+// Hostile files are refused quickly instead of freezing the page.
+const hostile = (sheet: string, shared = '') => readXlsx(zip({ 'xl/worksheets/sheet1.xml': sheet, 'xl/sharedStrings.xml': shared }));
+await assert.rejects(hostile('<row><c r="ZZZZZZ1"><v>1</v></c></row>'), /danneggiato/);
+await assert.rejects(hostile('<row><c r="XFD1"><v>1</v></c></row>'.repeat(400)), /troppo grande/);
+await assert.rejects(hostile(' '.repeat(60 * 1024 * 1024)), /troppo grande/);
+const started = Date.now();
+for (const tag of ['si', 't', 'rPh', 'row', 'c', 'v']) await hostile(`<row><c>${`<${tag}>`.repeat(100_000)}</c></row>`, `<si>${`<${tag}>`.repeat(100_000)}</si>`);
+assert.ok(Date.now() - started < 5000);
+assert.deepEqual(await hostile('<row><c t="s"><v>0</v></c><c t="s"><v>1</v></c></row>', '<sst><si><t>uno</t><rPh><t>x</t></rPh><t>!</t></si><si/></sst>'), [['uno!', '']]);
+
 await assert.rejects(readXlsx(new TextEncoder().encode('non è uno zip').buffer as ArrayBuffer), /non è un \.xlsx valido/);
 
 console.log('xlsx: all checks passed');

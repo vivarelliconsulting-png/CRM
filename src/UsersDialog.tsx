@@ -60,7 +60,7 @@ export function UsersDialog({ me, employees, onCreateEmployee, onClose }: Props)
             <button
               type="button"
               onClick={() => {
-                const password = prompt(`Nuova password per ${u.username} (almeno 8 caratteri):`);
+                const password = prompt(`Nuova password per ${u.username} (almeno 12 caratteri):`);
                 if (password) run(() => api(`/api/admin/users/${u.id}`, { method: 'PATCH', body: { password } }));
               }}
               className="p-2 rounded text-ink-2 hover:bg-paper"
@@ -111,8 +111,8 @@ export function UsersDialog({ me, employees, onCreateEmployee, onClose }: Props)
           <Field label="Nome utente (senza spazi)">
             <input required pattern="[A-Za-z0-9_.@\-]{3,40}" autoCapitalize="none" value={form.username} onChange={e => setForm({ ...form, username: e.target.value.trim() })} className={field} />
           </Field>
-          <Field label="Password iniziale (almeno 8 caratteri)">
-            <input required minLength={8} value={form.password} onChange={e => setForm({ ...form, password: e.target.value })} className={field} />
+          <Field label="Password iniziale (almeno 12 caratteri)">
+            <input required minLength={12} value={form.password} onChange={e => setForm({ ...form, password: e.target.value })} className={field} />
           </Field>
         </div>
         <Field label="Ruolo">

@@ -43,9 +43,11 @@ Un computer dell'ufficio fa da server; tutti gli altri usano il CRM dal browser,
 - Il CRM è pensato per la **rete dell'ufficio**: non aprire la porta 3100 sul router verso internet.
   Per lavorare da fuori usa una VPN verso l'ufficio.
 - In rete locale la connessione è in chiaro (http): va bene in un ufficio con Wi-Fi protetto da password, non su reti aperte.
-- Password di almeno 8 caratteri; dopo 10 tentativi sbagliati l'accesso da quel computer si blocca per 15 minuti
+- Password di almeno 12 caratteri (quelle più corte già in uso restano valide); dopo 10 tentativi sbagliati l'accesso da quel computer si blocca per 15 minuti
   (dopo 50 sullo stesso nome utente, da qualunque computer). Cambiare la propria password chiude l'accesso sugli altri dispositivi.
 - Una fattura emessa non si modifica e non si elimina, nemmeno da amministratore: si annulla. Si aggiornano solo incassi e note.
+- **Password dimenticata**: un amministratore la reimposta da Utenti. Se nessun amministratore riesce a entrare, dal computer server:
+  `npm run password -- locale NomeUtente`. Per la versione online `npm run password -- online NomeUtente` stampa l'SQL da eseguire nel database su Netlify.
 - Se un collega lascia l'azienda: Utenti › elimina il suo accesso (i dati che ha inserito restano).
 
 ## 6. Aggiornare il CRM

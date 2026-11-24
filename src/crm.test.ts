@@ -104,6 +104,10 @@ assert.deepEqual(describeDealChanges(deal('d', { amount: 100 }), deal('d', { amo
 const csv = toCsv([['Nome', 'Note'], ['Bar "Centrale"', 'riga1\nriga2; con punto e virgola']]);
 assert.ok(csv.startsWith('﻿'));
 assert.deepEqual(parseCsv(csv), [['Nome', 'Note'], ['Bar "Centrale"', 'riga1\nriga2; con punto e virgola']]);
+// Formulas are defused on the way out and come back as they were; phones and numbers are untouched.
+const risky = ['=1+1', '@SUM(A1)', '+cmd|x', '-2+cmd|x', '\t=1', '+39 055 123', '-12,5', '-', 'a=b'];
+assert.deepEqual(toCsv([[...risky, -3]]).slice(1).split(';'), ["'=1+1", "'@SUM(A1)", "'+cmd|x", "'-2+cmd|x", "'\t=1", '+39 055 123', '-12,5', '-', 'a=b', '-3']);
+assert.deepEqual(parseCsv(toCsv([['Testo', ...risky.slice(1)], risky]))[1], risky);
 assert.deepEqual(parseCsv('a,b,c\r\n1,"x,y",3\r\n\r\n'), [['a', 'b', 'c'], ['1', 'x,y', '3']]);
 assert.deepEqual(parseCsv('a\tb\n1\t2'), [['a', 'b'], ['1', '2']]);
 const fields = [

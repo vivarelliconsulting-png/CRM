@@ -8,4 +8,15 @@ data
 # Dati e documenti locali
 *.xlsx
 *.docx
+*.csv
+*.pdf
+*.sqlite*
+crm-*.json
+.claude
+
+# Segreti
+.env*
+*.pem
+*.key
+
 .impeccable/hook.cache.json

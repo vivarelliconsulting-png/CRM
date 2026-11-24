@@ -20,6 +20,8 @@ const REQUIRED: Record<string, Record<string, '' | []>> = {
 const fits = (value: unknown, empty: '' | []) => (Array.isArray(empty) ? Array.isArray(value) && value.every(x => x && typeof x === 'object') : typeof value === 'string');
 /** The required fields a record lacks (or has with the wrong type). */
 const lacking = (collection: string, d: Record<string, unknown>) => Object.entries(REQUIRED[collection] ?? {}).filter(([k, empty]) => !fits(d[k], empty));
+/** Where the author of a record is written: nobody signs for someone else, or rewrites what was signed. */
+const AUTHOR: Record<string, string> = { feed: 'actorId', timeline: 'by' };
 /** The only fields of an issued invoice that may still change (dealId only to be emptied, status only to 'annullata'). */
 const ISSUED_EDITABLE = new Set(['payments', 'notes', 'dealId', 'status']);
 
@@ -90,16 +92,23 @@ export interface ClientInfo {
 
 // ---- Passwords and sessions -----------------------------------------------
 
+const SCRYPT_P = 5; // with Node's N=16384, r=8: OWASP's minimum, in 16 MB of memory
+
 export function hashPassword(password: string): string {
   const salt = randomBytes(16);
-  return `scrypt$${salt.toString('base64')}$${scryptSync(password, salt, 32).toString('base64')}`;
+  return `scrypt$${salt.toString('base64')}$${scryptSync(password, salt, 32, { p: SCRYPT_P }).toString('base64')}$${SCRYPT_P}`;
 }
 
+/** Passwords saved before SCRYPT_P have no fourth part: they are hashed again at the next login. */
+const outdated = (stored: string) => stored.split('$')[3] !== String(SCRYPT_P);
+/** Checked when the username does not exist, so the answer takes as long as for one that does. */
+const NO_PASSWORD = `scrypt$${Buffer.alloc(16).toString('base64')}$${Buffer.alloc(32).toString('base64')}$${SCRYPT_P}`;
+
 export function verifyPassword(password: string, stored: string): boolean {
-  const [, salt, hash] = stored.split('$');
+  const [, salt, hash, p = '1'] = stored.split('$');
   if (!salt || !hash) return false;
   const expected = Buffer.from(hash, 'base64');
-  const actual = scryptSync(password, Buffer.from(salt, 'base64'), expected.length);
+  const actual = scryptSync(password, Buffer.from(salt, 'base64'), expected.length, { p: Number(p) });
   return timingSafeEqual(actual, expected);
 }
 
@@ -137,8 +146,8 @@ async function readJson(req: Request, limit = MAX_JSON) {
   }
 }
 
-const validPassword = (p: unknown): p is string => typeof p === 'string' && p.length >= 8 && p.length <= 200;
-const validUsername = (u: unknown): u is string => typeof u === 'string' && /^[\w.@-]{3,40}$/.test(u);
+export const validPassword = (p: unknown): p is string => typeof p === 'string' && p.length >= 12 && p.length <= 200;
+export const validUsername = (u: unknown): u is string => typeof u === 'string' && /^[\w.@-]{3,40}$/.test(u);
 
 export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, beforeRestore }: ApiOptions) {
   /** One line of the activity log. */
@@ -392,7 +401,7 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
         throw new HttpError(403, setupKey ? 'Codice di installazione sbagliato.' : 'Il primo accesso si crea dal computer che fa da server.');
       }
       if (!validUsername(username) || !validPassword(password) || typeof name !== 'string' || !name.trim()) {
-        throw new HttpError(400, 'Nome utente (3-40 caratteri), nome e password (almeno 8 caratteri) sono obbligatori.');
+        throw new HttpError(400, 'Nome utente (3-40 caratteri), nome e password (almeno 12 caratteri) sono obbligatori.');
       }
       const userId = await db.tx(async d => {
         if (Number((await d.get<{ n: number }>('SELECT COUNT(*) AS n FROM users'))!.n) > 0) throw new HttpError(409, 'Il primo accesso è già stato creato.');
@@ -409,11 +418,13 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       const account = `utente:${String(username).toLowerCase().slice(0, 40)}`;
       await throttle([[ip, 10], [account, 50]]);
       const u = typeof username === 'string' ? await db.get<{ id: string; pass: string }>('SELECT id, pass FROM users WHERE lower(username) = lower(?)', [username]) : undefined;
-      if (!u || typeof password !== 'string' || !verifyPassword(password, u.pass)) {
+      const correct = verifyPassword(typeof password === 'string' ? password : '', u?.pass ?? NO_PASSWORD);
+      if (!u || typeof password !== 'string' || !correct) {
         await audit(typeof username === 'string' ? username : '', 'accesso fallito', '', '', `da ${ip}`);
         throw new HttpError(401, 'Nome utente o password sbagliati.');
       }
       await db.run('DELETE FROM login_failures WHERE ip IN (?, ?)', [ip, account]);
+      if (outdated(u.pass)) await db.run('UPDATE users SET pass = ? WHERE id = ? AND pass = ?', [hashPassword(password), u.id, u.pass]);
       await audit(username, 'accesso', '', '', `da ${ip}`);
       return json(200, { ok: true }, { 'Set-Cookie': await startSession(req, u.id) });
     }
@@ -431,7 +442,7 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       const { current, password } = await readJson(req);
       const row = (await db.get<{ pass: string }>('SELECT pass FROM users WHERE id = ?', [user.id]))!;
       if (typeof current !== 'string' || !verifyPassword(current, row.pass)) throw new HttpError(400, 'La password attuale non è corretta.');
-      if (!validPassword(password)) throw new HttpError(400, 'La nuova password deve avere almeno 8 caratteri.');
+      if (!validPassword(password)) throw new HttpError(400, 'La nuova password deve avere almeno 12 caratteri.');
       await db.run('UPDATE users SET pass = ? WHERE id = ?', [hashPassword(password), user.id]);
       await db.run('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?', [user.id, sha256(tokenOf(req)!)]); // the other devices must log in again
       await audit(user.username, 'password cambiata');
@@ -491,6 +502,13 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
         }
         for (const id of deletes as string[]) if (!(await own(id))) throw new HttpError(403, 'Puoi eliminare solo i tuoi messaggi.');
       } else if (role === 'lettura') throw new HttpError(403, 'Il tuo accesso è in sola lettura.');
+      const author = AUTHOR[collection];
+      if (author) {
+        for (const u of upserts as Rec[]) {
+          const before = await current(u.id);
+          if (before ? JSON.stringify(before) !== JSON.stringify(u) : u[author] !== user.employee_id) throw new HttpError(403, 'Puoi scrivere solo a nome tuo.');
+        }
+      }
       if (ADMIN_ONLY.has(collection) && role !== 'admin') throw new HttpError(403, 'Solo un amministratore può cambiare pipeline, regole, campi, elenchi e impostazioni.');
       if (role === 'propri') {
         const owner = await ownership();
@@ -604,7 +622,7 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       const { username, password, employeeId } = body;
       const role: Role = ROLES.includes(body.role) ? body.role : body.admin ? 'admin' : 'completo';
       if (!validUsername(username) || !validPassword(password) || typeof employeeId !== 'string' || !ID_RE.test(employeeId)) {
-        throw new HttpError(400, 'Nome utente (3-40 caratteri, senza spazi), dipendente e password (almeno 8 caratteri) sono obbligatori.');
+        throw new HttpError(400, 'Nome utente (3-40 caratteri, senza spazi), dipendente e password (almeno 12 caratteri) sono obbligatori.');
       }
       if (await db.get('SELECT 1 AS x FROM users WHERE lower(username) = lower(?)', [username])) throw new HttpError(409, 'Esiste già un utente con questo nome.');
       try {
@@ -626,7 +644,7 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       const body = await readJson(req);
       const { password } = body;
       const role: Role | undefined = ROLES.includes(body.role) ? body.role : body.admin === undefined ? undefined : body.admin ? 'admin' : 'completo';
-      if (password !== undefined && !validPassword(password)) throw new HttpError(400, 'La password deve avere almeno 8 caratteri.');
+      if (password !== undefined && !validPassword(password)) throw new HttpError(400, 'La password deve avere almeno 12 caratteri.');
       if (userMatch[1] === user.id && role !== undefined && role !== 'admin') throw new HttpError(400, 'Non puoi togliere a te stesso i permessi di amministratore.');
       const pass = password === undefined ? null : hashPassword(password);
       await db.tx(async d => {

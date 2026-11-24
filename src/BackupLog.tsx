@@ -17,6 +17,12 @@ function copyWhen(name: string) {
 const size = (b: number) => (b > 1024 * 1024 ? `${(b / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`);
 const RESTORE_WARNING = 'Il ripristino sostituisce TUTTI i dati e i documenti attuali con quelli del backup. Prima viene salvata una copia dello stato attuale. Continuare?';
 
+/** True when the automatic copies have stopped: none in the last two days. */
+function dailyMissing(copies: ServerCopy[]) {
+  const last = copies.find(c => c.name.startsWith('giornaliero-')); // newest first
+  return !last || Date.now() - new Date(`${last.name.slice(12, 22)}T00:00`).getTime() > 3 * 86_400_000;
+}
+
 export function BackupSection() {
   const input = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState('');
@@ -70,6 +76,9 @@ export function BackupSection() {
       <h3 className="font-semibold mt-4">Copie sul server</h3>
       {copies === null && !error && <p className="text-muted mt-1">Caricamento…</p>}
       {copies?.length === 0 && <p className="text-muted mt-1">Ancora nessuna copia: la prima automatica arriva entro un giorno, oppure creane una adesso.</p>}
+      {copies && copies.length > 0 && dailyMissing(copies) && (
+        <p role="alert" className="mt-1 text-late font-semibold">Manca la copia automatica degli ultimi due giorni: scarica un backup adesso e controlla il server.</p>
+      )}
       {copies && copies.length > 0 && (
         <ul className="mt-2 divide-y divide-line border border-line rounded max-h-72 overflow-y-auto">
           {copies.map(c => (

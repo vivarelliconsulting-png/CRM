@@ -1,5 +1,8 @@
 // End-to-end check of the server API on a throwaway data folder:  npm run test:server
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { scryptSync } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -9,6 +12,9 @@ import { createCrmServer, hashPassword, verifyPassword } from './app.ts';
 
 assert.ok(verifyPassword('segreta123', hashPassword('segreta123')));
 assert.ok(!verifyPassword('sbagliata', hashPassword('segreta123')));
+// A hash saved by the first versions, weaker: still accepted.
+const oldHash = (p: string) => `scrypt$${Buffer.alloc(16, 1).toString('base64')}$${scryptSync(p, Buffer.alloc(16, 1), 32).toString('base64')}`;
+assert.ok(verifyPassword('segreta123', oldHash('segreta123')) && !verifyPassword('altra', oldHash('segreta123')));
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crm-test-'));
 const staticDir = path.join(dir, 'dist');
@@ -98,6 +104,38 @@ try {
   assert.equal((await call('/api/me', { cookie: saraElsewhere })).status, 401, 'other devices are logged out');
   assert.equal((await call('/api/login', { method: 'POST', body: { username: 'sara', password: 'nuova-password' } })).status, 200);
 
+  // An old hash becomes a strong one at the next login, with the same password.
+  const sqlite = new DatabaseSync(path.join(dir, 'data', 'crm.sqlite'));
+  const passOf = (u: string) => (sqlite.prepare('SELECT pass FROM users WHERE username = ?').get(u) as { pass: string }).pass;
+  sqlite.prepare("UPDATE users SET pass = ? WHERE username = 'sara'").run(oldHash('nuova-password'));
+  for (let i = 0; i < 2; i++) assert.equal((await call('/api/login', { method: 'POST', body: { username: 'sara', password: 'nuova-password' } })).status, 200);
+  assert.match(passOf('sara'), /\$5$/);
+  // Unknown usernames take as long as known ones.
+  const timed = async (username: string) => { const t = performance.now(); await call('/api/login', { method: 'POST', body: { username, password: 'no' } }); return performance.now() - t; };
+  const known = await timed('sara'), unknown = await timed('mai-visto');
+  assert.ok(unknown > known / 3, `${unknown} ms against ${known} ms`);
+
+  // The rescue script: refuses a short password or an unknown user, otherwise sets it and ends the sessions.
+  const rescue = (where: string, user: string, input: string) =>
+    new Promise<{ code: number | null; out: string }>(done => {
+      const p = spawn(process.execPath, ['--no-warnings', path.join(import.meta.dirname, 'nuova-password.ts'), where, user], { env: { ...process.env, CRM_DATA: path.join(dir, 'data') } });
+      let out = '';
+      p.stdout.on('data', d => (out += d));
+      p.on('close', code => done({ code, out }));
+      p.stdin.end(`${input}\n`);
+    });
+  const saraBefore = (await call('/api/login', { method: 'POST', body: { username: 'sara', password: 'nuova-password' } })).cookie!;
+  assert.equal((await rescue('locale', 'sara', 'corta')).code, 1);
+  assert.equal((await rescue('locale', 'nessuno', 'password-abbastanza')).code, 1);
+  assert.equal((await call('/api/me', { cookie: saraBefore })).status, 200);
+  assert.equal((await rescue('locale', 'SARA', 'password-di-riserva')).code, 0);
+  assert.equal((await call('/api/me', { cookie: saraBefore })).status, 401);
+  assert.ok(verifyPassword('password-di-riserva', passOf('sara')));
+  const sql = (await rescue('online', 'sara', 'password-di-riserva')).out;
+  assert.ok(verifyPassword('password-di-riserva', /'(scrypt[^']+)'/.exec(sql)![1]));
+  sqlite.close();
+  assert.equal((await call('/api/login', { method: 'POST', body: { username: 'sara', password: 'password-di-riserva' } })).status, 200);
+
   // Admin resets Sara's password: her sessions end.
   const saraId = (await call('/api/admin/users', { cookie: admin })).json.find((u: any) => u.username === 'sara').id;
   await call(`/api/admin/users/${saraId}`, { method: 'PATCH', cookie: admin, body: { password: 'reset-password' } });
@@ -110,7 +148,7 @@ try {
   await call('/api/admin/users', { method: 'POST', cookie: admin, body: { username: 'lino', password: 'password-lino', employeeId: 'e4', role: 'lettura' } });
   // Records are sent with every required field, as the pages do.
   const FULL: Record<string, object> = {
-    deals: { title: '', items: [] }, leads: { title: '' }, activities: { due: '' }, timeline: { text: '' }, docs: { name: '' }, feed: { text: '' },
+    deals: { title: '', items: [] }, leads: { title: '' }, activities: { due: '' }, timeline: { text: '', by: me.employeeId }, docs: { name: '' }, feed: { text: '', actorId: me.employeeId },
     invoices: { date: '', dueDate: '', items: [], payments: [], status: 'bozza' },
   };
   const full = (collection: string, upserts: unknown[] = []) => upserts.map(u => ({ ...FULL[collection], ...(u as object) }));
@@ -187,7 +225,14 @@ try {
   assert.equal((await syncAs(piero, 'activities', { upserts: [{ id: 'a-x', dealId: 'other' }] })).status, 403);
   assert.equal((await syncAs(piero, 'activities', { upserts: [{ id: 'a-y', dealId: 'mine' }] })).status, 200);
   assert.equal((await syncAs(piero, 'activities', { upserts: [{ id: 'a-z', dealId: 'not-saved-yet' }] })).status, 200, 'deal pushed later is fine');
-  assert.equal((await syncAs(piero, 'timeline', { upserts: [{ id: 't-x', ownerType: 'deal', ownerId: 'other' }] })).status, 403);
+  assert.equal((await syncAs(piero, 'timeline', { upserts: [{ id: 't-x', ownerType: 'deal', ownerId: 'other', by: 'e3' }] })).status, 403);
+  // Feed and history: only in one's own name, and nothing signed is rewritten.
+  for (const [c, author, mineOk] of [['feed', 'actorId', {}], ['timeline', 'by', { ownerType: 'client', ownerId: 'c1' }]] as const) {
+    assert.equal((await syncAs(piero, c, { upserts: [{ id: `${c}-x`, ...mineOk }] })).status, 403, 'not in the name of a colleague');
+    assert.equal((await syncAs(piero, c, { upserts: [{ id: `${c}-x`, ...mineOk, [author]: 'e3' }] })).status, 200);
+    assert.equal((await syncAs(piero, c, { upserts: [{ id: `${c}-x`, ...mineOk, [author]: 'e3' }] })).status, 200, 'sent again after a lost answer');
+    assert.equal((await syncAs(admin, c, { upserts: [{ id: `${c}-x`, ...mineOk, [author]: 'e3', text: 'cambiato' }] })).status, 403, 'nor rewritten, not even by an administrator');
+  }
   assert.equal((await syncAs(piero, 'clients', { upserts: [{ id: 'c2', name: 'Nuovo contatto' }] })).status, 200);
   assert.equal((await syncAs(piero, 'pipelines', { upserts: [{ id: 'all', value: [] }] })).status, 403, 'configuration is for admins');
   // A deal reassigned away from Piero reaches him as a removal.
