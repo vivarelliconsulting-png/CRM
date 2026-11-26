@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ChevronLeft, ChevronRight, Eye, Receipt } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Copy, Eye, Receipt } from 'lucide-react';
 import { QUOTE_STATUS_LABELS, dateKey, formatEuro, itemTotals, type Client, type Deal, type Employee, type QuoteStatus } from '../logic.ts';
 import type { Company } from '../crm.ts';
 import type { Invoice } from '../billing.ts';
@@ -17,6 +17,7 @@ interface Props {
   onOpenDeal: (deal: Deal) => void;
   onPreview: (dealId: string) => void;
   onToInvoice: (deal: Deal) => void;
+  onDuplicate?: (deal: Deal) => void; // missing for read-only users
   onSetStatus: (dealId: string, status: QuoteStatus) => void;
   onImport: (rows: Record<string, string>[]) => number;
 }
@@ -32,7 +33,7 @@ const STATUS_STYLE: Record<QuoteStatus | 'scaduto', string> = {
 const day = (d?: string) => (d ? new Date(`${d}T12:00`).toLocaleDateString('it-IT') : '—');
 
 /** Teamleader's "Preventivi": every issued quote (one per deal), searchable, filterable by status and owner, in pages. */
-export function Quotes({ deals, clients, companies, employees, invoices, now, onOpenDeal, onPreview, onToInvoice, onSetStatus, onImport }: Props) {
+export function Quotes({ deals, clients, companies, employees, invoices, now, onOpenDeal, onPreview, onToInvoice, onDuplicate, onSetStatus, onImport }: Props) {
   const [query, setQuery] = useState('');
   const [status, setStatus] = useState<QuoteStatus | 'scaduto' | 'tutti'>('tutti');
   const [owners, setOwners] = useState<string[]>([]);
@@ -122,6 +123,11 @@ export function Quotes({ deals, clients, companies, employees, invoices, now, on
                         <button onClick={() => onPreview(d.id)} className="h-8 px-2 rounded hover:bg-paper inline-flex items-center gap-1 text-ink-2" aria-label={`Anteprima del preventivo ${d.quoteNumber}`}>
                           <Eye className="w-4 h-4" aria-hidden /> Anteprima
                         </button>
+                        {onDuplicate && (
+                          <button onClick={() => onDuplicate(d)} className="h-8 px-2 rounded hover:bg-paper inline-flex items-center gap-1 text-ink-2" aria-label={`Duplica il preventivo ${d.quoteNumber}`}>
+                            <Copy className="w-4 h-4" aria-hidden /> Duplica
+                          </button>
+                        )}
                         {billed ? (
                           <span className="px-2 text-go font-semibold">Fatturato</span>
                         ) : (

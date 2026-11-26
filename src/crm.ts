@@ -177,6 +177,30 @@ export function nextRecurrence(deal: Deal, firstStageId: string, now: Date): Dea
   };
 }
 
+/** "Duplica" on a quote: a new deal with the same client, lines and terms, back at the first stage and without the old quote.
+ *  Number, date and status come when it is issued, as for any quote; invoices, documents and history stay with the original (they point to its id). */
+export function copyQuote(deal: Deal, firstStageId: string, now: Date): Deal {
+  return {
+    ...deal,
+    id: newId(),
+    stageId: firstStageId,
+    outcome: 'aperto',
+    closedAt: undefined,
+    lostReason: '',
+    quoteNumber: undefined,
+    quoteStatus: undefined,
+    quoteDate: undefined,
+    quoteValidUntil: undefined,
+    quoteAcceptedAt: undefined,
+    number: undefined,
+    previousDealId: undefined,
+    createdAt: now.getTime(),
+    startDate: dateKey(now),
+    closeDate: '',
+    items: deal.items.map(it => ({ ...it })),
+  };
+}
+
 // ---- Leads ----------------------------------------------------------------------
 
 export type LeadStatus = 'nuovo' | 'in-lavorazione' | 'qualificato' | 'convertito' | 'scartato';

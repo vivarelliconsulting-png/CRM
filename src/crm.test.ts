@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { DEFAULT_STAGES, type Client, type Deal, type Employee, type Task } from './logic.ts';
 import {
-  companyIdFor, splitCompanies, blankCompany, nextRecurrence, addMonths, convertLead, blankLead, funnel, performance, topClients,
+  companyIdFor, splitCompanies, blankCompany, nextRecurrence, copyQuote, addMonths, convertLead, blankLead, funnel, performance, topClients,
   toCsv, parseCsv, guessMapping, companyFromImport, projectFromImport, taskFromImport, quoteFromImport, importDate, parseAmount, periodStart, describeDealChanges, describeTaskChanges, pipelinesFromStages, allStages, pipelineOf,
   validEmail, campaignHtml, campaignRecipients, unreadByConversation, conversationOf, GENERAL_CHAT, bookingConflict, stampCompletion, nextAssignee, flowTask, flowStats, efficiency, taskFromTemplate, expiredTrash, type Flow, type TrashItem, type TimelineEntry, type Message, type Booking,
 } from './crm.ts';
@@ -49,6 +49,16 @@ assert.notEqual(next.id, 'r1');
 next.items[0].qty = 9;
 assert.equal(rec.items[0].qty, 1, 'items are copied, not shared');
 assert.equal(nextRecurrence(deal('n'), 'nuovo', now), null);
+
+// "Duplica" keeps client, lines and terms; drops the old quote, outcome and numbers.
+const quoted = { ...rec, clientId: 'c1', companyId: 'co1', quoteStatus: 'accettato' as const, quoteDate: '2026-01-10', quoteValidUntil: '2026-02-09', quoteAcceptedAt: '2026-01-20', number: 7, previousDealId: 'r0' };
+const dup = copyQuote(quoted, 'nuovo', now);
+assert.deepEqual([dup.title, dup.clientId, dup.companyId, dup.recurrence, dup.items], [quoted.title, 'c1', 'co1', 'monthly', quoted.items]);
+assert.deepEqual([dup.stageId, dup.outcome, dup.closedAt, dup.quoteNumber, dup.quoteStatus, dup.quoteDate, dup.quoteValidUntil, dup.quoteAcceptedAt, dup.number, dup.previousDealId, dup.startDate, dup.closeDate],
+  ['nuovo', 'aperto', undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, '2026-11-05', '']);
+assert.notEqual(dup.id, quoted.id);
+dup.items[0].qty = 9;
+assert.equal(quoted.items[0].qty, 1, 'items are copied, not shared');
 
 // Lead conversion: contact + company + deal; an existing company with the same name is reused.
 const lead = { ...blankLead('e1'), title: 'Nuovo sito', name: 'Laura Ugoci', companyName: 'Evoluzione Tech', phone: '333', email: 'l@x.it', source: 'Sito web', amount: 1500 };

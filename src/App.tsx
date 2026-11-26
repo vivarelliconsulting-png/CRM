@@ -9,7 +9,7 @@ import {
 import { putFile, deleteFile, openFile, MAX_FILE_BYTES } from './docStore.ts';
 import { Avatar, panel } from './ui.tsx';
 import {
-  pipelinesFromStages, allStages, pipelineOf, splitCompanies, nextRecurrence, convertLead, timelineEntry, describeDealChanges, describeTaskChanges,
+  pipelinesFromStages, allStages, pipelineOf, splitCompanies, nextRecurrence, copyQuote, convertLead, timelineEntry, describeDealChanges, describeTaskChanges,
   blankCompany, blankLead, companyIdFor, companyFromImport, parseAmount, importDate, projectFromImport, taskFromImport, quoteFromImport, squash, DEFAULT_PIPELINE_ID,
   type Company, type Lead, type Pipeline, type TimelineEntry, type TimelineOwner, type TimelineKind,
 } from './crm.ts';
@@ -1079,6 +1079,10 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
             onOpenDeal={d => openDeal(d)}
             onPreview={setQuoteDealId}
             onToInvoice={d => newInvoice(d)}
+            onDuplicate={readOnly ? undefined : d => {
+              closeDialogs();
+              setDealEdit({ deal: copyQuote(d, firstStageOf(pipelineOf(d)), new Date()), isNew: true, focusActivity: false });
+            }}
             onImport={importQuotes}
             onSetStatus={(id, status) => {
               const d = deals.find(x => x.id === id);
