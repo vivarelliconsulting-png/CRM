@@ -103,5 +103,7 @@ export function netlifyApi() {
     maxFile: 4 * 1024 * 1024,
     maxRestore: 5.5 * 1024 * 1024,
     setupKey: process.env.CRM_SETUP_KEY || undefined,
+    mailKey: process.env.CRM_MAIL_KEY || undefined,
+    bandi: process.env.BANDI_URL && process.env.BANDI_KEY ? { url: process.env.BANDI_URL, key: process.env.BANDI_KEY } : undefined,
   });
 }

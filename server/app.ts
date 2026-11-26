@@ -2,17 +2,20 @@
 // Only Node built-ins: node:sqlite for data, the filesystem for documents and daily copies.
 import http from 'node:http';
 import fs from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { dateKey } from '../src/logic.ts';
 import { createApi, type Backups, type Db, type Files } from './core.ts';
+import type { Mailer } from './mail.ts';
 
 export { ROW_COLLECTIONS, WHOLE_COLLECTIONS, hashPassword, verifyPassword } from './core.ts';
 
 export interface ServerOptions {
   dataDir: string;
   staticDir?: string; // built app (dist); omitted in tests
+  mailer?: Mailer; // tests give a fake mailbox
 }
 
 /** node:sqlite is synchronous, but the API awaits between statements: a queue keeps each transaction to itself. */
@@ -65,7 +68,14 @@ function folderBackups(dir: string): Backups {
   };
 }
 
-export function createCrmServer({ dataDir, staticDir }: ServerOptions) {
+/** The key that encrypts mailbox passwords: made once, kept beside the database file rather than inside it. */
+function mailKeyIn(dataDir: string) {
+  const file = path.join(dataDir, 'mail.key');
+  if (!fs.existsSync(file)) fs.writeFileSync(file, randomBytes(32).toString('base64'), { mode: 0o600 });
+  return fs.readFileSync(file, 'utf8').trim();
+}
+
+export function createCrmServer({ dataDir, staticDir, mailer }: ServerOptions) {
   const filesDir = path.join(dataDir, 'files');
   const backupsDir = path.join(dataDir, 'backups');
   fs.mkdirSync(filesDir, { recursive: true });
@@ -109,6 +119,9 @@ export function createCrmServer({ dataDir, staticDir }: ServerOptions) {
     maxFile: 25 * 1024 * 1024,
     maxRestore: 600 * 1024 * 1024,
     beforeRestore: dailyCopy, // keep today's state before replacing it
+    mailKey: mailKeyIn(dataDir),
+    mailer,
+    bandi: process.env.BANDI_URL && process.env.BANDI_KEY ? { url: process.env.BANDI_URL, key: process.env.BANDI_KEY } : undefined,
   });
 
   const MIME: Record<string, string> = {
@@ -170,9 +183,12 @@ export function createCrmServer({ dataDir, staticDir }: ServerOptions) {
     }
   };
   const daily = setInterval(runDaily, 6 * 3_600_000);
+  // Grant alerts go out on their day from 8:00: checked every 15 minutes.
+  const alerts = setInterval(() => void api.sendAlerts().catch(e => console.error('Invio avvisi bandi non riuscito:', e)), 15 * 60_000);
   server.on('close', () => {
     clearInterval(daily);
+    clearInterval(alerts);
     sqlite.close();
   });
-  return { server, dailyCopy: runDaily };
+  return { server, dailyCopy: runDaily, sendAlerts: api.sendAlerts };
 }

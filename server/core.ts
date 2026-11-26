@@ -4,14 +4,15 @@ import { scryptSync, randomBytes, timingSafeEqual, createHash, randomUUID } from
 import { parseBackup, migrateDeals, migrateTasks, refreshStageColors, dateKey, type Backup, type Stage } from '../src/logic.ts';
 import { campaignHtml, validEmail } from '../src/crm.ts';
 import { GCAL_RE, icsEvents } from '../src/gcal.ts';
+import { imapMailer, seal, unseal, type Folder, type MailAccount, type Mailer } from './mail.ts';
 
-export const ROW_COLLECTIONS = ['deals', 'clients', 'companies', 'leads', 'timeline', 'invoices', 'tasks', 'employees', 'activities', 'projects', 'products', 'docs', 'feed', 'kb', 'messages', 'campaigns', 'stock', 'resources', 'bookings', 'flows', 'templates', 'trash', 'alerts', 'folders', 'doccats'];
+export const ROW_COLLECTIONS = ['deals', 'clients', 'companies', 'leads', 'timeline', 'invoices', 'tasks', 'employees', 'activities', 'projects', 'products', 'docs', 'feed', 'kb', 'messages', 'campaigns', 'stock', 'resources', 'bookings', 'flows', 'templates', 'trash', 'alerts', 'folders', 'doccats', 'bandoAlerts'];
 /** Stored as one record (id "all") because order or shape matters as a whole. */
 export const WHOLE_COLLECTIONS = ['stages', 'pipelines', 'rules', 'settings', 'fields', 'lists'];
 /** Shared configuration: only administrators may change it. */
 const ADMIN_ONLY = new Set([...WHOLE_COLLECTIONS, 'campaigns']);
 /** What a "propri" user may write; employees only their own card. */
-const PROPRI_WRITES = new Set(['deals', 'leads', 'clients', 'companies', 'activities', 'timeline', 'invoices', 'docs', 'tasks', 'projects', 'feed', 'messages', 'bookings', 'alerts', 'trash', 'folders', 'doccats', 'kb', 'employees']);
+const PROPRI_WRITES = new Set(['deals', 'leads', 'clients', 'companies', 'activities', 'timeline', 'invoices', 'docs', 'tasks', 'projects', 'feed', 'messages', 'bookings', 'alerts', 'trash', 'folders', 'doccats', 'kb', 'employees', 'bandoAlerts']);
 /** The fields the pages cannot do without, with their empty value: a record without them would break the app for everyone. */
 const REQUIRED: Record<string, Record<string, '' | []>> = {
   deals: { title: '', items: [] }, leads: { title: '' }, clients: { name: '' }, companies: { name: '' }, employees: { name: '' },
@@ -87,6 +88,9 @@ export interface ApiOptions {
   maxRestore: number;
   setupKey?: string; // where there is no "server computer" (Netlify), the first administrator needs this code
   beforeRestore?: () => Promise<void> | void; // e.g. keep today's copy of the data before it is replaced
+  mailKey?: string; // encrypts the mailbox passwords; kept outside the database
+  mailer?: Mailer; // tests give a fake mailbox
+  bandi?: { url: string; key: string }; // BandiMatch, for the grants that fit each company
 }
 export interface ClientInfo {
   ip: string;
@@ -152,7 +156,7 @@ async function readJson(req: Request, limit = MAX_JSON) {
 export const validPassword = (p: unknown): p is string => typeof p === 'string' && p.length >= 12 && p.length <= 200;
 export const validUsername = (u: unknown): u is string => typeof u === 'string' && /^[\w.@-]{3,40}$/.test(u);
 
-export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, beforeRestore }: ApiOptions) {
+export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, beforeRestore, mailKey, mailer = imapMailer, bandi }: ApiOptions) {
   /** One line of the activity log. */
   const audit = (who: string, action: string, collection = '', recordId = '', label = '', d: Db = db) =>
     d.run('INSERT INTO audit (at, username, action, collection, record_id, label) VALUES (?, ?, ?, ?, ?, ?)', [Date.now(), who.slice(0, 64), action, collection, recordId, label.slice(0, 200)]);
@@ -323,7 +327,7 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       deals: md.deals, clients: md.clients, tasks: mt.tasks, employees: mt.employees,
       activities: raw('activities') ?? [], projects: raw('projects') ?? [], products: raw('products') ?? [],
       docs: raw('docs') ?? [], feed: raw('feed') ?? [], kb: raw('kb') ?? [], messages: raw('messages') ?? [], campaigns: raw('campaigns') ?? [],
-      stock: raw('stock') ?? [], resources: raw('resources') ?? [], bookings: raw('bookings') ?? [], flows: raw('flows') ?? [], templates: raw('templates') ?? [], trash: raw('trash') ?? [], alerts: raw('alerts') ?? [], folders: raw('folders') ?? [], doccats: raw('doccats') ?? [],
+      stock: raw('stock') ?? [], resources: raw('resources') ?? [], bookings: raw('bookings') ?? [], flows: raw('flows') ?? [], templates: raw('templates') ?? [], trash: raw('trash') ?? [], alerts: raw('alerts') ?? [], bandoAlerts: raw('bandoAlerts') ?? [], folders: raw('folders') ?? [], doccats: raw('doccats') ?? [],
       companies: raw('companies') ?? [], leads: raw('leads') ?? [], timeline: raw('timeline') ?? [], invoices: raw('invoices') ?? [],
     };
     const settings = raw('settings');
@@ -424,6 +428,105 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
   async function daily() {
     if (!(await backups.list()).some(b => b.name === `giornaliero-${dateKey(new Date())}.json`)) await snapshot('giornaliero');
     await db.run('DELETE FROM audit WHERE at < ?', [Date.now() - LOG_DAYS * 86_400_000]);
+  }
+
+  // ---- Comunicazioni: each person's mailbox, and grant alerts sent on a chosen day ----
+  const sealKey = () => {
+    if (!mailKey) throw new HttpError(400, 'Manca la chiave che cifra le password della posta: imposta CRM_MAIL_KEY tra le variabili del server.');
+    return mailKey;
+  };
+  const mailboxOf = async (userId: string): Promise<MailAccount | null> => {
+    const sealed = await getMeta(`mail:${userId}`, '');
+    return sealed ? (JSON.parse(unseal(sealKey(), sealed)) as MailAccount) : null;
+  };
+  /** What the mailbox said, as an answer the page can show. */
+  const viaMail = async <T>(fn: () => Promise<T>): Promise<T> => {
+    try {
+      return await fn();
+    } catch (e) {
+      throw e instanceof HttpError ? e : new HttpError(400, `Posta: ${(e as Error).message}`);
+    }
+  };
+  const MAX_ATTACH = 20 * 1024 * 1024;
+  /** CRM documents to attach, only those the sender may see. */
+  const attachments = async (u: User, ids: unknown) => {
+    if (ids === undefined) return [];
+    if (!Array.isArray(ids) || ids.length > 20 || !ids.every(x => typeof x === 'string' && ID_RE.test(x))) throw new HttpError(400, 'Allegati non validi.');
+    const visible = roleOf(u) === 'propri' ? visibleTo(u.employee_id, await ownership()) : null;
+    const out: { name: string; type: string; content: Uint8Array }[] = [];
+    let total = 0;
+    for (const id of ids as string[]) {
+      const rec = await db.get<{ data: string }>("SELECT data FROM records WHERE collection = 'docs' AND id = ? AND deleted = 0", [id]);
+      const doc = rec ? (JSON.parse(rec.data) as Rec) : null;
+      const meta = await db.get<{ type: string }>('SELECT type FROM files WHERE id = ?', [id]);
+      const content = doc && meta && (!visible || visible('docs', doc)) ? await files.get(id) : null;
+      if (!doc || !meta || !content) throw new HttpError(404, 'Un documento da allegare non esiste più.');
+      total += content.length;
+      if (total > MAX_ATTACH) throw new HttpError(400, 'Allegati troppo grandi: al massimo 20 MB in tutto.');
+      out.push({ name: String(doc.name || id), type: meta.type, content });
+    }
+    return out;
+  };
+  const emails = (v: unknown, max: number) => {
+    const list = Array.isArray(v) ? v.map(x => (typeof x === 'string' ? x.trim() : x)) : [];
+    if (list.length > max || !list.every(validEmail)) throw new HttpError(400, `Indirizzi email non validi (al massimo ${max}).`);
+    return list as string[];
+  };
+  const ROME = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Rome', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' });
+  const fill = (t: string, c: Rec) => t.replaceAll('{azienda}', String(c.name ?? ''));
+
+  /** Grant alerts whose day has come (from 8:00 Rome time), one email per company; stops in time and continues on the next run. */
+  async function sendAlerts(now = new Date(), budgetMs = 20_000) {
+    const parts = Object.fromEntries(ROME.formatToParts(now).map(x => [x.type, x.value]));
+    const today = `${parts.year}-${parts.month}-${parts.day}`;
+    const stop = Date.now() + budgetMs;
+    const rows = await db.all<{ id: string; data: string }>("SELECT id, data FROM records WHERE collection = 'bandoAlerts' AND deleted = 0");
+    for (const row of rows) {
+      let alert = JSON.parse(row.data) as Rec;
+      const day = String(alert.sendOn ?? '');
+      if (alert.status !== 'programmato' || !day || day > today || (day === today && Number(parts.hour) < 8)) continue;
+      const save = async (patch: Partial<Rec>) => {
+        alert = { ...alert, ...patch };
+        await db.tx(d => writeRecord(d, 'bandoAlerts', row.id, alert, ''));
+      };
+      const sender = await db.get<User>('SELECT id, username, employee_id, admin, role, access FROM users WHERE id = ?', [String(alert.userId ?? '')]);
+      let account: MailAccount | null = null;
+      let docs: Awaited<ReturnType<typeof attachments>> = [];
+      try {
+        if (!sender || roleOf(sender) === 'esterno') throw new Error("l'utente che l'ha programmato non esiste più");
+        account = await mailboxOf(sender.id);
+        if (!account) throw new Error('la casella email di chi l\'ha programmato non è collegata');
+        docs = await attachments(sender, alert.docIds);
+      } catch (e) {
+        await save({ status: 'errore', error: (e as Error).message, sentAt: Date.now() });
+        continue;
+      }
+      const results = (Array.isArray(alert.results) ? alert.results : []) as { companyId: string; to: string; ok: boolean; error?: string }[];
+      const done = new Set(results.map(r => r.companyId));
+      for (const companyId of (alert.companyIds as string[] | undefined) ?? []) {
+        if (done.has(companyId)) continue;
+        if (Date.now() > stop) break;
+        const rec = await db.get<{ data: string }>("SELECT data FROM records WHERE collection = 'companies' AND id = ? AND deleted = 0", [companyId]);
+        const c = rec ? (JSON.parse(rec.data) as Rec) : null;
+        const to = String(c?.email || c?.pec || '').trim();
+        if (!c || !validEmail(to)) results.push({ companyId, to, ok: false, error: c ? "l'azienda non ha email né PEC" : "l'azienda non esiste più" });
+        else {
+          try {
+            await mailer.send(account, { to: [to], cc: [], subject: fill(String(alert.subject ?? ''), c), text: fill(String(alert.body ?? ''), c), files: docs });
+            results.push({ companyId, to, ok: true });
+          } catch (e) {
+            results.push({ companyId, to, ok: false, error: (e as Error).message });
+          }
+        }
+        done.add(companyId);
+        await save({ results }); // kept after each email: a stopped run never sends one twice
+      }
+      const finished = ((alert.companyIds as string[] | undefined) ?? []).every(id => done.has(id));
+      if (finished) {
+        await save({ status: results.some(r => r.ok) || !results.length ? 'inviato' : 'errore', sentAt: Date.now() });
+        await audit(sender.username, 'avviso bando inviato', 'bandoAlerts', row.id, `${labelOf(alert)}: ${results.filter(r => r.ok).length}/${results.length}`);
+      }
+    }
   }
 
   // ---- Routes ----
@@ -529,6 +632,89 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       return json(200, { connected: true, events: icsEvents(await icsOf(address), from, to) });
     }
 
+    if (p.startsWith('/api/mail/') || p.startsWith('/api/bandi/')) {
+      if (roleOf(user) === 'esterno') throw new HttpError(403, 'Il tuo accesso non comprende le comunicazioni.');
+      if (p === '/api/mail/account' && method === 'GET') {
+        const a = await mailboxOf(user.id);
+        return json(200, { account: a && { ...a, pass: undefined } });
+      }
+      if (p === '/api/mail/account' && method === 'PUT') {
+        const b = await readJson(req);
+        const before = await mailboxOf(user.id);
+        const host = (v: unknown) => typeof v === 'string' && /^(?=.*[a-z])[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(v.trim()) && v.length <= 120;
+        // Only mail ports: the server must not become a way to reach other services.
+        if (!validEmail(b.email) || !host(b.imapHost) || !host(b.smtpHost) || ![993, 143].includes(b.imapPort) || ![465, 587].includes(b.smtpPort)) {
+          throw new HttpError(400, 'Servono email, server IMAP (porta 993 o 143) e server SMTP (porta 465 o 587).');
+        }
+        const pass = typeof b.pass === 'string' && b.pass ? b.pass : before?.pass;
+        if (!pass || pass.length > 300) throw new HttpError(400, 'Serve la password della casella (con Gmail, una «password per le app»).');
+        const account: MailAccount = {
+          email: b.email.trim(), name: typeof b.name === 'string' ? b.name.trim().slice(0, 80) : '', imapHost: b.imapHost.trim(), imapPort: b.imapPort,
+          smtpHost: b.smtpHost.trim(), smtpPort: b.smtpPort, user: typeof b.user === 'string' && b.user.trim() ? b.user.trim().slice(0, 200) : b.email.trim(), pass,
+        };
+        await viaMail(() => mailer.verify(account));
+        await setMeta(`mail:${user.id}`, seal(sealKey(), JSON.stringify(account)));
+        await audit(user.username, 'casella email collegata', '', '', account.email);
+        return json(200, { ok: true });
+      }
+      if (p === '/api/mail/account' && method === 'DELETE') {
+        await db.run('DELETE FROM meta WHERE key = ?', [`mail:${user.id}`]);
+        return json(200, { ok: true });
+      }
+      if (p === '/api/bandi/matches' && method === 'GET') {
+        if (!bandi) throw new HttpError(400, 'BandiMatch non è collegato: imposta BANDI_URL e BANDI_KEY tra le variabili del server.');
+        // Companies are known to BandiMatch by partita IVA or codice fiscale.
+        const byId = new Map<string, string[]>();
+        for (const c of (await allRecords()).companies as Rec[]) {
+          for (const raw of [c.vat, c.taxCode]) {
+            const key = String(raw ?? '').replace(/^IT/i, '').replace(/[\s.-]/g, '').toUpperCase();
+            if (/^[A-Z0-9]{11,16}$/.test(key)) byId.set(key, [...(byId.get(key) ?? []), c.id]);
+          }
+        }
+        const ids = [...byId.keys()].slice(0, 500);
+        let r: Response;
+        try {
+          r = await fetch(`${bandi.url.replace(/\/$/, '')}/api/integrations/crm/matches`, {
+            method: 'POST', headers: { Authorization: `Bearer ${bandi.key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }), signal: AbortSignal.timeout(25_000),
+          });
+        } catch {
+          throw new HttpError(400, 'BandiMatch non risponde: riprova fra poco.');
+        }
+        if (!r.ok) throw new HttpError(400, r.status === 401 ? 'BandiMatch ha rifiutato la chiave: controlla BANDI_KEY.' : `BandiMatch: errore ${r.status}.`);
+        const { results = [] } = (await r.json()) as { results?: { ids: string[]; matches: unknown[] }[] };
+        return json(200, { results: results.flatMap(x => [...new Set(x.ids.flatMap(id => byId.get(id) ?? []))].map(companyId => ({ companyId, matches: x.matches }))) });
+      }
+      const account = await mailboxOf(user.id);
+      if (!account) throw new HttpError(404, 'Collega prima la tua casella email.');
+      const box = /^\/api\/mail\/(inbox|sent)(?:\/(\d{1,10})(?:\/files\/(\d{1,3}))?)?$/.exec(p);
+      if (box && method === 'GET') {
+        const folder = box[1] as Folder;
+        if (!box[2]) return json(200, { messages: await viaMail(() => mailer.list(account, folder, 50)) });
+        if (!box[3]) {
+          const m = await viaMail(() => mailer.read(account, folder, Number(box[2])));
+          if (!m) throw new HttpError(404, 'Email non trovata: forse è stata spostata o eliminata.');
+          return json(200, m);
+        }
+        const f = await viaMail(() => mailer.file(account, folder, Number(box[2]), Number(box[3])));
+        if (!f) throw new HttpError(404, 'Allegato non trovato.');
+        // Attachments come from strangers: always downloaded, never opened as a page of this site.
+        return new Response(f.content as Uint8Array<ArrayBuffer>, {
+          headers: { ...SECURITY_HEADERS, 'Content-Type': 'application/octet-stream', 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(f.name)}`, 'Cache-Control': 'no-store' },
+        });
+      }
+      if (p === '/api/mail/send' && method === 'POST') {
+        const b = await readJson(req);
+        const to = emails(b.to, 50), cc = emails(b.cc ?? [], 50);
+        if (!to.length) throw new HttpError(400, 'Manca il destinatario.');
+        if (typeof b.subject !== 'string' || typeof b.text !== 'string' || b.subject.length > 300 || b.text.length > 200_000) throw new HttpError(400, 'Oggetto o testo non validi.');
+        const inReplyTo = typeof b.inReplyTo === 'string' && /^<[^<>\s]{1,300}>$/.test(b.inReplyTo) ? b.inReplyTo : undefined;
+        const docs = await attachments(user, b.docIds);
+        await viaMail(() => mailer.send(account, { to, cc, subject: b.subject, text: b.text, inReplyTo, files: docs }));
+        await audit(user.username, 'email inviata', '', '', `${b.subject.slice(0, 80)} → ${to.join(', ').slice(0, 100)}`);
+        return json(200, { ok: true });
+      }
+    }
+
     if (p === '/api/data' && method === 'GET') {
       const collections = await allRecords();
       if (roleOf(user) === 'esterno') {
@@ -598,6 +784,20 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
         for (const u of upserts as Rec[]) {
           const before = await current(u.id);
           if (before ? JSON.stringify(before) !== JSON.stringify(u) : u[author] !== user.employee_id) throw new HttpError(403, 'Puoi scrivere solo a nome tuo.');
+        }
+      }
+      if (collection === 'bandoAlerts') {
+        // Each alert goes out from its author's mailbox: nobody schedules one for someone else, and only the server marks it sent.
+        for (const u of upserts as Rec[]) {
+          const before = await current(u.id);
+          const same = (k: string) => JSON.stringify(u[k] ?? null) === JSON.stringify(before?.[k] ?? null);
+          if (u.userId !== user.id || u.ownerId !== user.employee_id || (before && (before.userId !== user.id || before.status !== 'programmato')) || u.status !== 'programmato' || !same('results')) {
+            throw new HttpError(403, 'Puoi programmare e cambiare solo i tuoi avvisi non ancora inviati.');
+          }
+        }
+        for (const id of deletes as string[]) {
+          const before = await current(id);
+          if (before && before.userId !== user.id && role !== 'admin') throw new HttpError(403, 'Puoi eliminare solo i tuoi avvisi.');
         }
       }
       if (ADMIN_ONLY.has(collection) && role !== 'admin') throw new HttpError(403, 'Solo un amministratore può cambiare pipeline, regole, campi, elenchi e impostazioni.');
@@ -764,6 +964,7 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
         await d.run('DELETE FROM sessions WHERE user_id = ?', [userMatch[1]]);
         await d.run('DELETE FROM users WHERE id = ?', [userMatch[1]]);
         await d.run('DELETE FROM meta WHERE key = ?', [`gcal:${userMatch[1]}`]);
+        await d.run('DELETE FROM meta WHERE key = ?', [`mail:${userMatch[1]}`]);
         await audit(user.username, 'utente eliminato', 'users', '', who, d);
       });
       return json(200, { ok: true });
@@ -874,5 +1075,5 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       return json(status, { error: e instanceof HttpError ? e.message : 'Errore del server.' });
     }
   };
-  return Object.assign(handler, { daily });
+  return Object.assign(handler, { daily, sendAlerts });
 }

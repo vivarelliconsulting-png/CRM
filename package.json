@@ -10,12 +10,15 @@
     "start": "node server/main.ts",
     "password": "node server/nuova-password.ts",
     "lint": "tsc --noEmit",
-    "test": "node src/logic.test.ts && node src/crm.test.ts && node src/calendar.test.ts && node src/folders.test.ts && node src/gcal.test.ts && node src/visura.test.ts && node src/billing.test.ts && node src/xlsx.test.ts && node server/app.test.ts && node server/postgres.test.ts"
+    "test": "node src/logic.test.ts && node src/crm.test.ts && node src/calendar.test.ts && node src/folders.test.ts && node src/gcal.test.ts && node src/visura.test.ts && node src/billing.test.ts && node src/xlsx.test.ts && node server/app.test.ts && node server/mail.test.ts && node server/postgres.test.ts"
   },
   "dependencies": {
     "@netlify/blobs": "^11.1.7",
     "@netlify/database": "^2.0.2",
+    "imapflow": "^2.12.2",
     "lucide-react": "^1.69.0",
+    "mailparser": "^3.15.0",
+    "nodemailer": "^10.6.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "unpdf": "^1.9.1"
@@ -23,7 +26,9 @@
   "devDependencies": {
     "@netlify/database-dev": "^1.0.1",
     "@tailwindcss/vite": "^4.3.4",
+    "@types/mailparser": "^3.9.0",
     "@types/node": "^24.19.2",
+    "@types/nodemailer": "^8.0.2",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.2.1",

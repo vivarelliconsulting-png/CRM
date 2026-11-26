@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { Bell, X, Briefcase, ListChecks, CalendarDays, FolderOpen, Users, MessagesSquare, UserCog, LogOut, Settings as SettingsIcon } from 'lucide-react';
+import { Bell, X, Briefcase, ListChecks, CalendarDays, FolderOpen, Users, MessagesSquare, UserCog, LogOut, Mail, Settings as SettingsIcon } from 'lucide-react';
 import {
   DEFAULT_STAGES, DEFAULT_SETTINGS, TASK_COLUMNS, newId, blankClient, blankEmployee,
   load, save, addFeed, feedEvent, applyRules, WON_TRIGGER, formatEuro, dateKey, numberRecords, QUOTE_STATUS_LABELS,
@@ -51,8 +51,9 @@ import { Flows, NEW_PROJECT } from './views/Flows.tsx';
 import { Efficiency, Templates, Trash } from './views/TaskExtras.tsx';
 import { stampCompletion, taskFromTemplate, expiredTrash, unreadByConversation, type Flow, type TaskTemplate, type TrashItem, type Message, type Campaign, type Resource, type Booking } from './crm.ts';
 import { Bookings } from './views/Bookings.tsx';
+import { Mailbox, BandiAlerts, type BandoAlert } from './views/Comms.tsx';
 
-type View = 'preventivi' | 'flussi' | 'efficienza' | 'modelli' | 'cestino' | 'messenger' | 'marketing' | 'prenotazioni' | 'feed' | 'kb' | 'lead' | 'affari' | 'clienti' | 'aziende' | 'fatture' | 'prodotti' | 'analisi' | 'incarichi' | 'progetti' | 'calendario' | 'documenti' | 'dipendenti';
+type View = 'preventivi' | 'flussi' | 'efficienza' | 'modelli' | 'cestino' | 'messenger' | 'marketing' | 'prenotazioni' | 'feed' | 'kb' | 'lead' | 'affari' | 'clienti' | 'aziende' | 'fatture' | 'prodotti' | 'analisi' | 'incarichi' | 'progetti' | 'calendario' | 'documenti' | 'dipendenti' | 'posta' | 'avvisi';
 
 // Left rail = areas; top bar = the pages of the current area.
 const AREAS = [
@@ -60,6 +61,7 @@ const AREAS = [
   { label: 'Collaborazione', color: '#16a571', icon: MessagesSquare, pages: [['messenger', 'Messenger'], ['feed', 'Feed'], ['kb', 'Knowledge base']] },
   { label: 'Incarichi e progetti', color: '#f08c1a', icon: ListChecks, pages: [['incarichi', 'Task'], ['flussi', 'Flussi'], ['progetti', 'Progetti'], ['efficienza', 'Efficienza'], ['modelli', 'Modelli'], ['cestino', 'Cestino']] },
   { label: 'Calendario', color: '#e5484d', icon: CalendarDays, pages: [['calendario', 'Calendario'], ['prenotazioni', 'Prenotazioni']] },
+  { label: 'Comunicazioni', color: '#d6457a', icon: Mail, pages: [['posta', 'Posta'], ['avvisi', 'Avvisi bandi']] },
   { label: 'Documenti', color: '#8b5cf6', icon: FolderOpen, pages: [['documenti', 'Documenti']] },
   { label: 'Dipendenti', color: '#0ea5b7', icon: Users, pages: [['dipendenti', 'Dipendenti']] },
 ] as const satisfies { label: string; color: string; icon: unknown; pages: readonly (readonly [View, string])[] }[];
@@ -106,6 +108,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
   const [alerts, setAlerts] = useSyncedRows<Alert>('alerts', rows('alerts'));
   const [folders, setFolders] = useSyncedRows<DocFolder>('folders', rows('folders'));
   const [docCats, setDocCats] = useSyncedRows<DocCategory>('doccats', rows('doccats'));
+  const [bandoAlerts, setBandoAlerts] = useSyncedRows<BandoAlert>('bandoAlerts', rows('bandoAlerts'));
   // When each chat was last read on this computer.
   const [lastRead, setLastRead] = useState<Record<string, number>>(() => load('affari.chatLetti', {}));
   useEffect(() => save('affari.chatLetti', lastRead), [lastRead]);
@@ -1168,6 +1171,19 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
               if (t && status === 'fatto' && t.status !== 'fatto') log("ha completato l'incarico", { type: 'task', id });
               if (t && t.status !== status) track('task', id, 'change', `stato: ${TASK_COLUMNS.find(c => c.id === status)?.name ?? status}`);
             }}
+          />
+        )}
+        {view === 'posta' && <Mailbox docs={docs} signature={employees.find(e => e.id === meId)?.signature ?? ''} />}
+        {view === 'avvisi' && (
+          <BandiAlerts
+            companies={companies}
+            docs={docs}
+            alerts={bandoAlerts}
+            me={{ userId: user.id, employeeId: meId }}
+            signature={employees.find(e => e.id === meId)?.signature ?? ''}
+            readOnly={readOnly}
+            onSave={a => setBandoAlerts(prev => upsert(prev, a))}
+            onDelete={id => setBandoAlerts(prev => prev.filter(a => a.id !== id))}
           />
         )}
         {view === 'calendario' && (
