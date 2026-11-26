@@ -2,7 +2,7 @@
 import { ACTIVITY_LABELS, dateKey, dueStatus, deadlineStatus, projectProgress, type Activity, type Deal, type DueStatus, type Project, type Task } from './logic.ts';
 import { invoiceState, type Invoice } from './billing.ts';
 
-export type EntryKind = 'activity' | 'task' | 'project' | 'invoice';
+export type EntryKind = 'activity' | 'task' | 'project' | 'invoice' | 'google';
 
 /** One entry in a day: a deal activity, a task, project or invoice deadline. */
 export interface CalEntry {
@@ -65,7 +65,7 @@ export function calendarEntries(
 }
 
 /** Timed entries first by time, then project, task and invoice deadlines. */
-const KIND_ORDER: Record<EntryKind, string> = { activity: '', project: '~0', task: '~1', invoice: '~2' };
+const KIND_ORDER: Record<EntryKind, string> = { activity: '', project: '~0', task: '~1', invoice: '~2', google: '' };
 export const entryOrder = (a: CalEntry, b: CalEntry) => {
   const x = a.time || KIND_ORDER[a.kind], y = b.time || KIND_ORDER[b.kind];
   return x < y ? -1 : x > y ? 1 : 0; // not localeCompare: it would ignore the "~"

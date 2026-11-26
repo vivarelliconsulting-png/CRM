@@ -3,6 +3,7 @@
 import { scryptSync, randomBytes, timingSafeEqual, createHash, randomUUID } from 'node:crypto';
 import { parseBackup, migrateDeals, migrateTasks, refreshStageColors, dateKey, type Backup, type Stage } from '../src/logic.ts';
 import { campaignHtml, validEmail } from '../src/crm.ts';
+import { GCAL_RE, icsEvents } from '../src/gcal.ts';
 
 export const ROW_COLLECTIONS = ['deals', 'clients', 'companies', 'leads', 'timeline', 'invoices', 'tasks', 'employees', 'activities', 'projects', 'products', 'docs', 'feed', 'kb', 'messages', 'campaigns', 'stock', 'resources', 'bookings', 'flows', 'templates', 'trash', 'alerts', 'folders', 'doccats'];
 /** Stored as one record (id "all") because order or shape matters as a whole. */
@@ -25,8 +26,10 @@ const AUTHOR: Record<string, string> = { feed: 'actorId', timeline: 'by' };
 /** The only fields of an issued invoice that may still change (dealId only to be emptied, status only to 'annullata'). */
 const ISSUED_EDITABLE = new Set(['payments', 'notes', 'dealId', 'status']);
 
-type Role = 'admin' | 'completo' | 'propri' | 'lettura';
-const ROLES: Role[] = ['admin', 'completo', 'propri', 'lettura'];
+type Role = 'admin' | 'completo' | 'propri' | 'lettura' | 'esterno';
+const ROLES: Role[] = ['admin', 'completo', 'propri', 'lettura', 'esterno'];
+/** What an administrator may grant to an "esterno" user, as "collection:id". */
+const GRANTABLE = new Set(['deals', 'projects', 'companies', 'clients', 'folders']);
 const COLLECTIONS = new Set([...ROW_COLLECTIONS, ...WHOLE_COLLECTIONS]);
 
 const SESSION_DAYS = 30;
@@ -184,13 +187,13 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
     for (const [key, max] of limits) if ((await attempts(key)) > max) throw refuse();
   };
 
-  type User = { id: string; username: string; employee_id: string; admin: number; role: string };
+  type User = { id: string; username: string; employee_id: string; admin: number; role: string; access: string };
   const tokenOf = (req: Request) => /(?:^|;\s*)crm_session=([A-Za-z0-9_-]+)/.exec(req.headers.get('cookie') ?? '')?.[1];
   const userOf = async (req: Request): Promise<User | null> => {
     const token = tokenOf(req);
     if (!token) return null;
     const row = await db.get<User & { expires: number }>(
-      'SELECT u.id, u.username, u.employee_id, u.admin, u.role, s.expires FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?',
+      'SELECT u.id, u.username, u.employee_id, u.admin, u.role, u.access, s.expires FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?',
       [sha256(token)],
     );
     if (!row || Number(row.expires) < Date.now()) return null;
@@ -205,7 +208,22 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
     return sessionCookie(req, token, SESSION_DAYS * 86_400);
   };
   const roleOf = (u: User): Role => (Number(u.admin) ? 'admin' : ROLES.includes(u.role as Role) ? (u.role as Role) : 'completo');
-  const publicUser = (u: User) => ({ id: u.id, username: u.username, employeeId: u.employee_id, admin: Boolean(Number(u.admin)), role: roleOf(u) });
+  const accessOf = (u: User): string[] => {
+    try {
+      const a = JSON.parse(u.access);
+      return Array.isArray(a) ? a.filter(x => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  };
+  const publicUser = (u: User) => ({ id: u.id, username: u.username, employeeId: u.employee_id, admin: Boolean(Number(u.admin)), role: roleOf(u), access: accessOf(u) });
+  /** Grants sent by an administrator; undefined when not sent. */
+  const accessIn = (v: unknown): string[] | undefined => {
+    if (v === undefined) return undefined;
+    const ok = (g: unknown) => typeof g === 'string' && GRANTABLE.has(g.slice(0, g.indexOf(':'))) && ID_RE.test(g.slice(g.indexOf(':') + 1));
+    if (!Array.isArray(v) || v.length > 500 || !v.every(ok)) throw new HttpError(400, 'Accessi non validi.');
+    return [...new Set(v as string[])];
+  };
 
   // ---- What a "propri" user may see: their own deals and leads, and what hangs off them ----
   type Rec = { id: string; ownerId?: string; dealId?: string; ownerType?: string; [k: string]: unknown };
@@ -228,6 +246,36 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
   const visibleTo = (emp: string, owner: Map<string, string>) => (collection: string, d: Rec) => {
     if (collection === 'deals' || collection === 'leads') return d.ownerId === emp;
     return parentsOf(collection, d).every(p => owner.get(p) === emp); // left over from a deleted deal: not theirs either
+  };
+
+  // ---- What an "esterno" user may see: only what was granted, what hangs off it, and the names it needs ----
+  const OWNER_COLLECTION: Record<string, string> = { deal: 'deals', project: 'projects', company: 'companies', client: 'clients' };
+  /** The record as an "esterno" user may see it, or null. Built from the whole data set, since links point both ways. */
+  const externalView = (u: User, all: Record<string, unknown[]>) => {
+    const granted = new Set(accessOf(u));
+    const seen = new Set(granted);
+    const has = (c: string, id: unknown) => seen.has(`${c}:${id}`);
+    const add = (c: string, id: unknown) => typeof id === 'string' && id && seen.add(`${c}:${id}`);
+    const rows = (c: string) => (all[c] ?? []) as Rec[];
+    for (let n = -1; n !== seen.size; ) {
+      n = seen.size;
+      for (const f of rows('folders')) if (has('folders', f.parentId)) add('folders', f.id);
+    }
+    for (const d of rows('deals')) if (granted.has(`deals:${d.id}`)) add('clients', d.clientId), add('companies', d.companyId);
+    for (const p of rows('projects')) if (granted.has(`projects:${p.id}`)) add('clients', p.clientId);
+    for (const t of rows('tasks')) if (granted.has(`projects:${t.projectId}`)) add('tasks', t.id);
+    for (const c of ['activities', 'invoices']) for (const x of rows(c)) if (granted.has(`deals:${x.dealId}`)) add(c, x.id);
+    for (const l of rows('leads')) if (granted.has(`deals:${l.convertedDealId}`)) add('leads', l.id);
+    // History and documents of granted records only, not of a contact shown just for its name.
+    const owned = (d: Rec) => (d.ownerType === 'task' ? has('tasks', d.ownerId) : granted.has(`${OWNER_COLLECTION[d.ownerType ?? '']}:${d.ownerId}`));
+    for (const c of ['timeline', 'docs']) for (const x of rows(c)) if (owned(x) || (c === 'docs' && has('folders', x.folderId))) add(c, x.id);
+    const people = new Set<unknown>();
+    for (const [c, list] of Object.entries(all)) for (const x of list as Rec[]) if (has(c, x.id)) people.add(x.ownerId).add(x.assigneeId).add(x.by);
+    return (c: string, d: Rec): Rec | null => {
+      if (WHOLE_COLLECTIONS.includes(c) || c === 'doccats') return d; // configuration the pages need to render
+      if (c === 'employees') return d.id === u.employee_id ? d : people.has(d.id) ? { id: d.id, name: d.name } : null;
+      return has(c, d.id) ? d : null;
+    };
   };
 
   /** Chat messages: the general channel ("tutti") for everyone, direct messages only for sender and recipient. */
@@ -449,8 +497,44 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       return json(200, { ok: true });
     }
 
+    // Each person's own Google Calendar: the secret address stays on the server, never sent back to the browser.
+    const icsOf = async (address: string) => {
+      let r: Response;
+      try {
+        r = await fetch(address, { signal: AbortSignal.timeout(10_000) });
+      } catch {
+        throw new HttpError(400, 'Google Calendar non raggiungibile: riprova fra poco.');
+      }
+      const body = await r.text();
+      if (!r.ok || !body.startsWith('BEGIN:VCALENDAR')) throw new HttpError(400, "Google non ha dato il calendario: controlla l'indirizzo segreto iCal (forse è stato reimpostato).");
+      return body;
+    };
+    if (p === '/api/me/gcal' && method === 'PUT') {
+      const { address } = await readJson(req);
+      if (typeof address !== 'string' || !GCAL_RE.test(address.trim())) throw new HttpError(400, "Serve l'«Indirizzo segreto in formato iCal» di Google Calendar (inizia con https://calendar.google.com/calendar/ical/).");
+      await icsOf(address.trim());
+      await setMeta(`gcal:${user.id}`, address.trim());
+      return json(200, { ok: true });
+    }
+    if (p === '/api/me/gcal' && method === 'DELETE') {
+      await db.run('DELETE FROM meta WHERE key = ?', [`gcal:${user.id}`]);
+      return json(200, { ok: true });
+    }
+    if (p === '/api/me/gcal/events' && method === 'GET') {
+      const address = await getMeta(`gcal:${user.id}`, '');
+      if (!address) return json(200, { connected: false, events: [] });
+      const from = url.searchParams.get('from') ?? '', to = url.searchParams.get('to') ?? '';
+      const span = (Date.parse(to) - Date.parse(from)) / 86_400_000;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || !(span >= 0 && span <= 62)) throw new HttpError(400, 'Periodo non valido.');
+      return json(200, { connected: true, events: icsEvents(await icsOf(address), from, to) });
+    }
+
     if (p === '/api/data' && method === 'GET') {
       const collections = await allRecords();
+      if (roleOf(user) === 'esterno') {
+        const view = externalView(user, collections);
+        for (const c of Object.keys(collections)) collections[c] = (collections[c] as Rec[]).map(d => view(c, d)).filter(Boolean);
+      }
       if (roleOf(user) === 'propri') {
         const visible = visibleTo(user.employee_id, await ownership());
         for (const c of Object.keys(collections)) collections[c] = (collections[c] as Rec[]).filter(d => visible(c, d));
@@ -460,23 +544,30 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
     }
     if (p === '/api/changes' && method === 'GET') {
       const since = Number(url.searchParams.get('since') ?? 0) || 0;
+      const external = roleOf(user) === 'esterno';
+      const now = Number(await getMeta('seq', '0'));
+      // Grants changed since this client last asked, while no record did: everything is sent again, once.
+      const resend = external && since < Number(await getMeta(`access-seq:${user.id}`, '0'));
       const rows = await db.all<{ collection: string; id: string; data: string | null; deleted: number; seq: number; by: string }>(
-        'SELECT collection, id, data, deleted, seq, "by" FROM records WHERE seq > ? ORDER BY seq LIMIT 5000',
-        [since],
+        `SELECT collection, id, data, deleted, seq, "by" FROM records WHERE seq > ? ORDER BY seq${resend ? '' : ' LIMIT 5000'}`,
+        [resend ? 0 : since],
       );
       // For "propri", a record they may not see arrives as a removal: a deal reassigned to a colleague disappears.
       const visible = roleOf(user) === 'propri' ? visibleTo(user.employee_id, await ownership()) : null;
+      const view = external ? externalView(user, await allRecords()) : null;
       return json(200, {
-        seq: rows.length ? Number(rows[rows.length - 1].seq) : Math.max(since, 0),
+        seq: Math.max(rows.length ? Number(rows[rows.length - 1].seq) : Math.max(since, 0), resend ? now : 0),
         epoch: await getMeta('epoch', ''),
         changes: rows.map(r => {
-          const data = Number(r.deleted) ? null : (JSON.parse(r.data!) as Rec);
+          let data = Number(r.deleted) ? null : (JSON.parse(r.data!) as Rec);
+          if (data && view) data = view(r.collection, data);
           const hidden = data && ((visible && !visible(r.collection, data)) || (r.collection === 'messages' && !messageVisible(user.employee_id, data)));
           return { collection: r.collection, id: r.id, data: hidden ? null : data, by: r.by };
         }),
       });
     }
     if (p === '/api/sync' && method === 'POST') {
+      if (roleOf(user) === 'esterno') throw new HttpError(403, 'Il tuo accesso è in sola lettura.');
       const { collection, upserts = [], deletes = [] } = await readJson(req);
       if (!COLLECTIONS.has(collection)) throw new HttpError(400, 'Raccolta sconosciuta.');
       if (!Array.isArray(upserts) || !Array.isArray(deletes)) throw new HttpError(400, 'Formato non valido.');
@@ -562,7 +653,7 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
     }
     if ((p === '/api/quote-number' || p === '/api/invoice-number') && method === 'POST') {
       // Numbers come from the server so two people never issue the same one.
-      if (roleOf(user) === 'lettura') throw new HttpError(403, 'Il tuo accesso è in sola lettura.');
+      if (roleOf(user) === 'lettura' || roleOf(user) === 'esterno') throw new HttpError(403, 'Il tuo accesso è in sola lettura.');
       const kind = p === '/api/quote-number' ? 'quote' : 'invoice';
       const year = new Date().getFullYear();
       const n = await bump(`${kind}-${year}`);
@@ -573,11 +664,12 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
     const fileMatch = /^\/api\/files\/([A-Za-z0-9_-]{1,64})$/.exec(p);
     if (fileMatch) {
       const id = fileMatch[1];
-      if ((method === 'PUT' || method === 'DELETE') && roleOf(user) === 'lettura') throw new HttpError(403, 'Il tuo accesso è in sola lettura.');
+      if ((method === 'PUT' || method === 'DELETE') && (roleOf(user) === 'lettura' || roleOf(user) === 'esterno')) throw new HttpError(403, 'Il tuo accesso è in sola lettura.');
       // A file and its "docs" record share the id: "propri" users reach only the files of documents they may see.
       const doc = await db.get<{ data: string }>("SELECT data FROM records WHERE collection = 'docs' AND id = ? AND deleted = 0", [id]);
       const docData = doc ? (JSON.parse(doc.data) as Rec) : null;
       if (roleOf(user) === 'propri' && (docData ? !visibleTo(user.employee_id, await ownership())('docs', docData) : method !== 'PUT')) throw new HttpError(404, 'File non trovato.');
+      if (roleOf(user) === 'esterno' && !(docData && externalView(user, await allRecords())('docs', docData))) throw new HttpError(404, 'File non trovato.');
       if (method === 'PUT') {
         // Documents never change: a new version is a new document.
         if (await db.get('SELECT 1 AS x FROM files WHERE id = ?', [id])) throw new HttpError(409, 'Esiste già un documento con questo identificativo.');
@@ -615,24 +707,25 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
     // ---- Administration ----
     if (p.startsWith('/api/admin/') && !Number(user.admin)) throw new HttpError(403, 'Serve un account amministratore.');
     if (p === '/api/admin/users' && method === 'GET') {
-      return json(200, (await db.all<User>('SELECT id, username, employee_id, admin, role FROM users ORDER BY username')).map(publicUser));
+      return json(200, (await db.all<User>('SELECT id, username, employee_id, admin, role, access FROM users ORDER BY username')).map(publicUser));
     }
     if (p === '/api/admin/users' && method === 'POST') {
       const body = await readJson(req);
       const { username, password, employeeId } = body;
       const role: Role = ROLES.includes(body.role) ? body.role : body.admin ? 'admin' : 'completo';
+      const access = accessIn(body.access) ?? [];
       if (!validUsername(username) || !validPassword(password) || typeof employeeId !== 'string' || !ID_RE.test(employeeId)) {
         throw new HttpError(400, 'Nome utente (3-40 caratteri, senza spazi), dipendente e password (almeno 12 caratteri) sono obbligatori.');
       }
       if (await db.get('SELECT 1 AS x FROM users WHERE lower(username) = lower(?)', [username])) throw new HttpError(409, 'Esiste già un utente con questo nome.');
       try {
-        await db.run('INSERT INTO users (id, username, pass, employee_id, admin, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [
-          randomUUID(), username, hashPassword(password), employeeId, role === 'admin' ? 1 : 0, role, Date.now(),
+        await db.run('INSERT INTO users (id, username, pass, employee_id, admin, role, access, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [
+          randomUUID(), username, hashPassword(password), employeeId, role === 'admin' ? 1 : 0, role, JSON.stringify(access), Date.now(),
         ]);
       } catch {
         throw new HttpError(409, 'Esiste già un utente con questo nome.');
       }
-      await audit(user.username, 'utente creato', 'users', '', `${username} (${role})`);
+      await audit(user.username, 'utente creato', 'users', '', `${username} (${role}${access.length ? `, ${access.length} accessi` : ''})`);
       return json(200, { ok: true });
     }
     // Checked again inside the transaction: two administrators removing each other at once must not leave none.
@@ -644,6 +737,7 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
       const body = await readJson(req);
       const { password } = body;
       const role: Role | undefined = ROLES.includes(body.role) ? body.role : body.admin === undefined ? undefined : body.admin ? 'admin' : 'completo';
+      const access = accessIn(body.access);
       if (password !== undefined && !validPassword(password)) throw new HttpError(400, 'La password deve avere almeno 12 caratteri.');
       if (userMatch[1] === user.id && role !== undefined && role !== 'admin') throw new HttpError(400, 'Non puoi togliere a te stesso i permessi di amministratore.');
       const pass = password === undefined ? null : hashPassword(password);
@@ -654,8 +748,11 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
           await d.run('DELETE FROM sessions WHERE user_id = ?', [userMatch[1]]); // a reset logs that person out everywhere
         }
         if (role !== undefined) await d.run('UPDATE users SET admin = ?, role = ? WHERE id = ?', [role === 'admin' ? 1 : 0, role, userMatch[1]]);
+        if (access !== undefined) await d.run('UPDATE users SET access = ? WHERE id = ?', [JSON.stringify(access), userMatch[1]]);
+        // What an "esterno" user sees changed while no record did: their change feed sends everything again.
+        if (role !== undefined || access !== undefined) await setMeta(`access-seq:${userMatch[1]}`, String(await bump('seq', d)), d);
         const who = (await d.get<{ username: string }>('SELECT username FROM users WHERE id = ?', [userMatch[1]]))?.username ?? userMatch[1];
-        await audit(user.username, 'utente modificato', 'users', '', [who, pass && 'nuova password', role].filter(Boolean).join(', '), d);
+        await audit(user.username, 'utente modificato', 'users', '', [who, pass && 'nuova password', role, access && `accessi: ${access.length}`].filter(Boolean).join(', '), d);
       });
       return json(200, { ok: true });
     }
@@ -666,6 +763,7 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
         const who = (await d.get<{ username: string }>('SELECT username FROM users WHERE id = ?', [userMatch[1]]))?.username ?? userMatch[1];
         await d.run('DELETE FROM sessions WHERE user_id = ?', [userMatch[1]]);
         await d.run('DELETE FROM users WHERE id = ?', [userMatch[1]]);
+        await d.run('DELETE FROM meta WHERE key = ?', [`gcal:${userMatch[1]}`]);
         await audit(user.username, 'utente eliminato', 'users', '', who, d);
       });
       return json(200, { ok: true });

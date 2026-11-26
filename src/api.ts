@@ -37,7 +37,8 @@ export interface Me {
   username: string;
   employeeId: string;
   admin: boolean;
-  role: 'admin' | 'completo' | 'propri' | 'lettura';
+  role: 'admin' | 'completo' | 'propri' | 'lettura' | 'esterno';
+  access?: string[]; // esterno only: granted records as "collection:id"
   maxFile?: number; // largest document this server accepts, in bytes
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Bell, X, Briefcase, ListChecks, CalendarDays, FolderOpen, Users, MessagesSquare, UserCog, LogOut, Settings as SettingsIcon } from 'lucide-react';
 import {
   DEFAULT_STAGES, DEFAULT_SETTINGS, TASK_COLUMNS, newId, blankClient, blankEmployee,
@@ -19,7 +19,7 @@ import { LeadDialog } from './LeadDialog.tsx';
 import { InvoiceDialog } from './InvoiceDialog.tsx';
 import { Invoices } from './views/Invoices.tsx';
 import { ConfigContext, FieldsDialog } from './config.tsx';
-import { invoiceFromDeal, blankInvoice, invoiceState, mergeLists, type Invoice, type CustomField, type Lists } from './billing.ts';
+import { invoiceFromDeal, blankInvoice, invoiceState, mergeLists, isReadOnly, type Invoice, type CustomField, type Lists } from './billing.ts';
 import { ContactsView, CompaniesView } from './views/Parties.tsx';
 import { Leads } from './views/Leads.tsx';
 import { useSyncedRows, useSyncedValue, useSyncStatus } from './sync.ts';
@@ -63,6 +63,7 @@ const AREAS = [
   { label: 'Documenti', color: '#8b5cf6', icon: FolderOpen, pages: [['documenti', 'Documenti']] },
   { label: 'Dipendenti', color: '#0ea5b7', icon: Users, pages: [['dipendenti', 'Dipendenti']] },
 ] as const satisfies { label: string; color: string; icon: unknown; pages: readonly (readonly [View, string])[] }[];
+type Area = { label: string; color: string; icon: typeof Briefcase; pages: readonly (readonly [View, string])[] };
 
 type Edit<T> = { item: T; isNew: boolean } | null;
 
@@ -119,6 +120,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
   const [printInvoiceId, setPrintInvoiceId] = useState<string | null>(null);
   const [fieldsOpen, setFieldsOpen] = useState(false);
   const isAdmin = user.role === 'admin';
+  const readOnly = isReadOnly(user.role);
   /** For "propri" users the server refuses some changes: stop here, before the related records are touched. */
   const refused = (allowed: boolean, message: string) => {
     if (user.role !== 'propri' || allowed) return false;
@@ -133,10 +135,17 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
   const [usersOpen, setUsersOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
   // A remembered page that no longer exists (e.g. the removed 'inventario') falls back to Affari.
-  const [view, setView] = useState<View>(() => {
+  const [chosenView, setView] = useState<View>(() => {
     const saved = load<string>('affari.view', 'affari');
     return AREAS.some(a => a.pages.some(([key]) => key === saved)) ? saved as View : 'affari';
   });
+  // An external user sees only the pages where the server sent them something; the rest of the CRM stays hidden.
+  const externalPages: Partial<Record<View, boolean>> = {
+    affari: deals.length > 0, clienti: clients.length > 0, aziende: companies.length > 0, progetti: workProjects.length > 0, incarichi: workTasks.length > 0,
+    calendario: deals.length + workTasks.length + workProjects.length > 0, documenti: docs.length + folders.length > 0,
+  };
+  const areas: readonly Area[] = user.role === 'esterno' ? AREAS.map(a => ({ ...a, pages: a.pages.filter(([key]) => externalPages[key]) })).filter(a => a.pages.length) : AREAS;
+  const view: View = areas.some(a => a.pages.some(([key]) => key === chosenView)) ? chosenView : areas[0]?.pages[0][0] ?? 'documenti'; // nothing granted yet: an empty, read-only page
   const [openProjectId, setOpenProjectId] = useState<string | null>(null);
 
   const [dealEdit, setDealEdit] = useState<{ deal: Deal; isNew: boolean; focusActivity: boolean } | null>(null);
@@ -147,21 +156,22 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
   const [productEdit, setProductEdit] = useState<Edit<Product>>(null);
   const [stagesPipelineId, setStagesPipelineId] = useState<string | null>(null);
   const [companyEdit, setCompanyEdit] = useState<Edit<Company>>(null);
+  const visuraFor = useRef<{ id: string; file: File } | null>(null); // the visura a new company was made from, attached when saved
   const [leadEdit, setLeadEdit] = useState<Edit<Lead>>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [quoteDealId, setQuoteDealId] = useState<string | null>(null);
   const [now, setNow] = useState(() => new Date());
 
-  useEffect(() => save('affari.view', view), [view]);
+  useEffect(() => save('affari.view', chosenView), [chosenView]);
   useEffect(() => {
-    if (user.role === 'lettura') return; // cannot write; an admin or colleague will convert the data
+    if (readOnly) return; // cannot write; an admin or colleague will convert the data
     const r = splitCompanies(clients, companies, deals);
     if (r.newCompanies.length) setCompanies(prev => [...prev, ...r.newCompanies.filter(n => !prev.some(c => c.id === n.id))]);
     if (r.changedClients.length) setClients(prev => prev.map(c => r.changedClients.find(x => x.id === c.id) ?? c));
     if (r.changedDeals.length) setDeals(prev => prev.map(d => r.changedDeals.find(x => x.id === d.id) ?? d));
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (user.role === 'lettura') return;
+    if (readOnly) return;
     const old = new Set(expiredTrash(trash, Date.now()).map(t => t.id));
     if (old.size) {
       setTrash(prev => prev.filter(t => !old.has(t.id)));
@@ -170,12 +180,12 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
   // Every project and deal gets its "Nr.", whichever way it was created (dialog, flow, import, lead conversion, renewal).
   useEffect(() => {
-    if (user.role === 'lettura') return;
+    if (readOnly) return;
     const numbered = numberRecords(projects);
     if (numbered) setProjects(numbered);
   }, [projects]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (user.role === 'lettura') return;
+    if (readOnly) return;
     const numbered = numberRecords(deals);
     if (numbered) setDeals(numbered);
   }, [deals]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -185,7 +195,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
     return () => clearInterval(t);
   }, []);
 
-  const area = AREAS.find(a => a.pages.some(([key]) => key === view)) ?? AREAS[0];
+  const area: Area | undefined = areas.find(a => a.pages.some(([key]) => key === view)) ?? areas[0];
   const meId = user.employeeId; // who you are comes from the login
   const unread = unreadByConversation(messages, meId, lastRead);
   const unreadTotal = Object.values(unread).reduce((s, n) => s + n, 0);
@@ -429,7 +439,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
   // A reminder that just went off also pops up as a browser notification, once.
   useEffect(() => {
     const fresh = ringing.filter(r => !r.alert.firedAt);
-    if (!fresh.length || user.role === 'lettura') return;
+    if (!fresh.length || readOnly) return;
     if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
       for (const { alert, entry } of fresh) new Notification(entry.label, { body: `${entry.sub ? `${entry.sub} · ` : ''}${offsetLabel(alert.offset)}`, tag: alert.id });
     }
@@ -738,7 +748,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
       </header>
       <div className="flex-1 flex">
       <nav aria-label="Aree" className="shrink-0 w-20 bg-[#1b1550]/45 flex flex-col items-center gap-1 py-3 overflow-y-auto sticky top-16 h-[calc(100vh-4rem)]">
-        {AREAS.map(a => {
+        {areas.map(a => {
           const Icon = a.icon;
           const active = a === area;
           return (
@@ -788,8 +798,8 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
 
       <div className="flex-1 min-w-0 flex flex-col">
         <div className="bg-[#1b1550]/30 backdrop-blur-sm text-white">
-          <nav aria-label={area.label} className="px-4 sm:px-6 h-14 flex items-center gap-1 overflow-x-auto">
-            {area.pages.map(([key, label]) => (
+          <nav aria-label={area?.label ?? 'Pagine'} className="px-4 sm:px-6 h-14 flex items-center gap-1 overflow-x-auto">
+            {area?.pages.map(([key, label]) => (
               <button
                 key={key}
                 onClick={() => {
@@ -803,14 +813,14 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
                 {key === 'messenger' && unreadTotal > 0 && <span className="ml-1.5 px-1.5 rounded-full bg-[#ff5752] text-xs font-semibold">{unreadTotal}</span>}
               </button>
             ))}
-            {user.role === 'lettura' && <span className="ml-auto rounded-full px-3 py-1 bg-white/20 font-semibold whitespace-nowrap">Accesso in sola lettura</span>}
+            {readOnly && <span className="ml-auto rounded-full px-3 py-1 bg-white/20 font-semibold whitespace-nowrap">Accesso in sola lettura</span>}
             {syncStatus === 'offline' && (
               <span role="status" className="ml-auto rounded-full px-3 py-1 bg-[#ff5752] font-semibold whitespace-nowrap">
                 Server non raggiungibile: le modifiche si salvano appena torna la connessione
               </span>
             )}
             {syncStatus === 'saving' && <span role="status" className="ml-auto text-white/80 whitespace-nowrap">Salvataggio…</span>}
-            <button onClick={() => setSettingsOpen(true)} className={`${syncStatus === 'ok' && user.role !== 'lettura' ? 'ml-auto ' : ''}flex items-center gap-2 h-9 pl-1 pr-2 rounded-full hover:bg-white/10`} aria-label={`Utente: ${me?.name ?? user.username}. Impostazioni`}>
+            <button onClick={() => setSettingsOpen(true)} className={`${syncStatus === 'ok' && !readOnly ? 'ml-auto ' : ''}flex items-center gap-2 h-9 pl-1 pr-2 rounded-full hover:bg-white/10`} aria-label={`Utente: ${me?.name ?? user.username}. Impostazioni`}>
               {me ? <Avatar name={me.name} size={30} /> : <span className="w-[30px] h-[30px] rounded-full bg-white/25" />}
               <span className="hidden md:inline whitespace-nowrap">{me?.name ?? user.username}</span>
             </button>
@@ -1039,6 +1049,17 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
             employees={employees}
             onOpen={openCompany}
             onNew={() => setCompanyEdit({ item: { ...blankCompany(), ownerId: meId }, isNew: true })}
+            onVisura={(data, file) => {
+              const same = data.vat && companies.find(c => c.vat.replace(/\D/g, '') === data.vat);
+              if (same) {
+                alert(`«${same.name}» ha già la partita IVA ${data.vat}: apro la sua scheda.`);
+                openCompany(same);
+                return;
+              }
+              const item = { ...blankCompany(), ownerId: meId, ...data };
+              visuraFor.current = { id: item.id, file };
+              setCompanyEdit({ item, isNew: true });
+            }}
             onBulkUpdate={(ids, patch) => setCompanies(prev => prev.map(c => (ids.includes(c.id) ? { ...c, ...patch } : c)))}
             onBulkDelete={deleteCompanies}
             onImport={importCompanies}
@@ -1161,7 +1182,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
             onOpenProject={openProject}
             invoices={invoices}
             onOpenInvoice={openInvoice}
-            alerts={user.role === 'lettura' ? undefined : { list: alerts, meId, onChange: setAlerts }}
+            alerts={readOnly ? undefined : { list: alerts, meId, onChange: setAlerts }}
           />
         )}
         {view === 'documenti' && (
@@ -1174,7 +1195,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
             companies={companies}
             folders={folders}
             categories={docCats}
-            readOnly={user.role === 'lettura'}
+            readOnly={readOnly}
             onUpload={uploadDocs}
             onOpenDoc={openDoc}
             onDeleteDoc={doc => deleteDocs(d => d.id === doc.id)}
@@ -1291,6 +1312,8 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
           onSave={c => {
             if (companyEdit.isNew) log("ha aggiunto l'azienda", undefined);
             setCompanies(prev => upsert(prev, c));
+            if (companyEdit.isNew && visuraFor.current?.id === c.id) void uploadDocs([visuraFor.current.file], 'company', c.id);
+            visuraFor.current = null;
             setCompanyEdit(null);
           }}
           onDelete={id => deleteCompanies([id])}
@@ -1494,6 +1517,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
         <UsersDialog
           me={user}
           employees={employees}
+          content={{ deals: deals.map(d => ({ id: d.id, name: d.title })), projects: workProjects, companies, clients, folders }}
           onCreateEmployee={name => {
             const e = blankEmployee(name);
             setEmployees(prev => [...prev, e]);

@@ -1,11 +1,12 @@
-import { useState } from 'react';
-import { Plus, Phone, Mail } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { Plus, Phone, Mail, FileText } from 'lucide-react';
 import { formatEuro, type Client, type Deal, type Employee } from '../logic.ts';
 import type { Company } from '../crm.ts';
 import { useConfig } from '../config.tsx';
 import { CONTACT_FIELDS, COMPANY_FIELDS } from '../csvFields.ts';
 import { useSelection, SelectAll, BulkBar, bulkBtn, bulkSelect, downloadCsv, ExportButton, ImportButton } from '../Bulk.tsx';
-import { primaryBtn, panel, pageHeader, pageTitle, GlassSearch, Avatar } from '../ui.tsx';
+import { primaryBtn, panel, pageHeader, pageTitle, GlassSearch, Avatar, glassBtn } from '../ui.tsx';
+import { companyFromVisura, parseVisura, pdfText } from '../visura.ts';
 
 const th = 'px-3 py-2 font-semibold';
 const td = 'px-3 py-2.5';
@@ -157,6 +158,8 @@ export function CompaniesView(p: Common & {
   clients: Client[];
   onOpen: (c: Company) => void;
   onNew: () => void;
+  /** A new company filled in from its visura camerale (the PDF is kept to attach on save). */
+  onVisura: (data: Partial<Company>, file: File) => void;
   onBulkUpdate: (ids: string[], patch: Partial<Company>) => void;
 }) {
   const [query, setQuery] = useState('');
@@ -179,6 +182,7 @@ export function CompaniesView(p: Common & {
       <header className={pageHeader}>
         <h1 className={pageTitle}>Aziende</h1>
         <button onClick={p.onNew} className={primaryBtn}><Plus className="w-4 h-4" aria-hidden /> Crea</button>
+        <VisuraButton onVisura={p.onVisura} />
         <GlassSearch value={query} onChange={setQuery} placeholder="Nome, partita IVA, email, indirizzo" label="Cerca aziende" />
         <div className="ml-auto flex gap-2">
           <ImportButton what="aziende" fields={COMPANY_FIELDS} onImport={p.onImport} />
@@ -254,6 +258,42 @@ export function CompaniesView(p: Common & {
           </>
         )}
       </main>
+    </>
+  );
+}
+
+/** Reads a visura camerale (PDF from the Registro Imprese) and hands over what it found. */
+function VisuraButton({ onVisura }: { onVisura: (data: Partial<Company>, file: File) => void }) {
+  const input = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <>
+      <button onClick={() => input.current?.click()} disabled={busy} className={glassBtn} title="Crea l'azienda caricando la visura camerale in PDF: i dati si compilano da soli">
+        <FileText className="w-4 h-4" aria-hidden /> {busy ? 'Leggo la visura…' : 'Da visura'}
+      </button>
+      <input
+        ref={input}
+        type="file"
+        accept="application/pdf,.pdf"
+        className="hidden"
+        onChange={async e => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (!file) return;
+          setBusy(true);
+          try {
+            const text = await pdfText(file);
+            if (!text.trim()) throw new Error('il PDF non contiene testo (probabilmente è una scansione): scarica la visura originale dal Registro Imprese');
+            const data = companyFromVisura(parseVisura(text));
+            if (!data.name && !data.vat) throw new Error('non trovo né la denominazione né la partita IVA: è una visura camerale?');
+            onVisura(data, file);
+          } catch (err) {
+            alert(`Non riesco a leggere «${file.name}»: ${(err as Error).message}`);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
     </>
   );
 }

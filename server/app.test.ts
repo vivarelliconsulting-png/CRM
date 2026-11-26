@@ -256,6 +256,43 @@ try {
   await call(`/api/admin/users/${linoId}`, { method: 'PATCH', cookie: admin, body: { role: 'completo' } });
   assert.equal((await call('/api/me', { cookie: lino })).json.role, 'completo');
 
+  // "esterno": sees only what was granted and what hangs off it, writes nothing.
+  for (const access of [['segreti:x'], ['deals:../x'], 'deals:x', Array(501).fill('deals:x')]) {
+    assert.equal((await call('/api/admin/users', { method: 'POST', cookie: admin, body: { username: 'eva', password: 'password-eva!', employeeId: 'e5', role: 'esterno', access } })).status, 400);
+  }
+  await call('/api/admin/users', { method: 'POST', cookie: admin, body: { username: 'eva', password: 'password-eva!', employeeId: 'e5', role: 'esterno', access: ['projects:p-ext', 'folders:fo1'] } });
+  await seed('projects', [{ id: 'p-ext', name: 'Suo', deadline: '', clientId: 'c1', ownerId: 'e9' }, { id: 'p-no', name: 'Altro', deadline: '' }]);
+  await seed('tasks', [{ id: 'tk-ext', title: 'x', due: '', projectId: 'p-ext' }, { id: 'tk-no', title: 'x', due: '', projectId: 'p-no' }]);
+  await seed('folders', [{ id: 'fo1', name: 'A', parentId: '' }, { id: 'fo2', name: 'B', parentId: 'fo1' }, { id: 'fo3', name: 'C', parentId: '' }]);
+  await seed('docs', [{ id: 'f-proj', ownerType: 'project', ownerId: 'p-ext' }, { id: 'f-task', ownerType: 'task', ownerId: 'tk-ext' }, { id: 'f-sub', folderId: 'fo2' }, { id: 'f-no', ownerType: 'project', ownerId: 'p-no' }]);
+  assert.equal((await call('/api/files/f-no', { method: 'PUT', cookie: admin, raw: 'riservato', type: 'text/plain' })).status, 200);
+  const eva = (await call('/api/login', { method: 'POST', body: { username: 'eva', password: 'password-eva!' } })).cookie!;
+  assert.deepEqual((await call('/api/me', { cookie: eva })).json.access, ['projects:p-ext', 'folders:fo1']);
+  const ev = (await call('/api/data', { cookie: eva })).json.collections;
+  assert.deepEqual(ev.projects.map((d: any) => d.id), ['p-ext']);
+  assert.deepEqual(ev.tasks.map((d: any) => d.id), ['tk-ext']);
+  assert.deepEqual(ev.docs.map((d: any) => d.id).sort(), ['f-proj', 'f-sub', 'f-task']);
+  assert.deepEqual(ev.folders.map((d: any) => d.id), ['fo1', 'fo2']);
+  assert.deepEqual(ev.clients.map((d: any) => d.id), ['c1'], 'the client of the project, for its name');
+  assert.deepEqual([ev.deals, ev.leads, ev.invoices, ev.timeline, ev.messages, ev.feed], [[], [], [], [], [], []]);
+  assert.deepEqual(ev.employees, [{ id: 'e9', name: 'Altro' }], 'only the name of the owner');
+  await seed('stages', [{ id: 'all', value: [{ id: 'nuovo', name: 'Nuovo' }] }]);
+  assert.equal((await call('/api/data', { cookie: eva })).json.collections.stages.length, 1, 'configuration stays');
+  for (const c of ['deals', 'messages']) assert.equal((await syncAs(eva, c, { upserts: [{ id: 'x', from: 'e5', to: 'tutti', text: 'x' }] })).status, 403);
+  assert.equal((await call('/api/quote-number', { method: 'POST', cookie: eva })).status, 403);
+  assert.equal((await call('/api/files/f-proj', { method: 'PUT', cookie: eva, raw: 'x', type: 'text/plain' })).status, 403);
+  assert.equal((await call('/api/files/f-no', { cookie: eva })).status, 404);
+  assert.ok(!JSON.stringify((await call('/api/changes?since=0', { cookie: eva })).json).includes('Altrui'), 'nothing else leaks through changes');
+  // Grant removed: no record changed, yet the project reaches her as a removal.
+  const evaSeq = (await call('/api/changes?since=0', { cookie: eva })).json.seq;
+  const evaId = (await call('/api/admin/users', { cookie: admin })).json.find((u: any) => u.username === 'eva').id;
+  assert.equal((await call(`/api/admin/users/${evaId}`, { method: 'PATCH', cookie: admin, body: { access: [1] } })).status, 400);
+  assert.equal((await call(`/api/admin/users/${evaId}`, { method: 'PATCH', cookie: admin, body: { access: ['folders:fo1'] } })).status, 200);
+  const evaCh = (await call(`/api/changes?since=${evaSeq}`, { cookie: eva })).json;
+  assert.equal(evaCh.changes.find((c: any) => c.id === 'p-ext').data, null);
+  assert.equal(evaCh.changes.find((c: any) => c.id === 'f-sub').data.id, 'f-sub');
+  assert.deepEqual((await call(`/api/changes?since=${evaCh.seq}`, { cookie: eva })).json.changes, [], 'sent again only once');
+
   // Messenger: general channel for all, direct messages only for the two people; nobody writes as someone else.
   const adminEmp = me.employeeId;
   const msg = (id: string, from: string, to: string) => ({ id, from, to, text: `testo ${id}`, createdAt: 1 });
@@ -314,7 +351,7 @@ try {
   // Backup, then restore an old-format browser backup: data is converted and every client is told to reload.
   const backup = (await call('/api/admin/backup', { cookie: admin })).json;
   assert.equal(backup.app, 'crm-affari');
-  assert.equal(backup.files.length, 4);
+  assert.equal(backup.files.length, 5);
   const epochBefore = (await call('/api/changes?since=0', { cookie: admin })).json.epoch;
   const old = {
     ...backup,
@@ -343,6 +380,25 @@ try {
   assert.ok(copies.some((c: any) => c.name.startsWith('prima-del-ripristino-')), 'and a JSON copy the page can restore');
   assert.ok((await call(`/api/admin/backups/${copies[0].name}`, { cookie: admin })).json.app === 'crm-affari');
   assert.ok((await call('/api/admin/log?q=ripristino', { cookie: admin })).json.length >= 1);
+
+  // Own Google Calendar: only Google's iCal address is accepted, and it never comes back to the browser.
+  const gcal = 'https://calendar.google.com/calendar/ical/me%40gmail.com/private-abc123/basic.ics';
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
+    String(input) === gcal ? new Response('BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nDTSTART:20261127T090000Z\r\nSUMMARY:Dentista\r\nEND:VEVENT\r\nEND:VCALENDAR') : realFetch(input, init)) as typeof fetch;
+  try {
+    assert.deepEqual((await call('/api/me/gcal/events?from=2026-11-01&to=2026-11-30', { cookie: admin })).json, { connected: false, events: [] });
+    assert.equal((await call('/api/me/gcal', { method: 'PUT', cookie: admin, body: { address: 'http://127.0.0.1/basic.ics' } })).status, 400);
+    assert.equal((await call('/api/me/gcal', { method: 'PUT', cookie: admin, body: { address: gcal } })).status, 200);
+    const ev = await call('/api/me/gcal/events?from=2026-11-01&to=2026-11-30', { cookie: admin });
+    assert.deepEqual(ev.json.events.map((e: { day: string; time: string; title: string }) => `${e.day} ${e.time} ${e.title}`), ['2026-11-27 10:00 Dentista']);
+    assert.ok(!ev.text.includes('private-abc123'));
+    assert.equal((await call('/api/me/gcal/events?from=2026-01-01&to=2026-12-31', { cookie: admin })).status, 400);
+    assert.equal((await call('/api/me/gcal', { method: 'DELETE', cookie: admin })).status, 200);
+    assert.equal((await call('/api/me/gcal/events?from=2026-11-01&to=2026-11-30', { cookie: admin })).json.connected, false);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 
   // Static files: the app is served, nothing outside it.
   assert.equal((await call('/')).text, '<!doctype html>APP');

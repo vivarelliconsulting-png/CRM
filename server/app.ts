@@ -84,9 +84,9 @@ export function createCrmServer({ dataDir, staticDir }: ServerOptions) {
     CREATE TABLE IF NOT EXISTS audit (at BIGINT NOT NULL, username TEXT NOT NULL, action TEXT NOT NULL, collection TEXT NOT NULL, record_id TEXT NOT NULL, label TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS audit_at ON audit (at);
   `);
-  if (!(sqlite.prepare('PRAGMA table_info(users)').all() as { name: string }[]).some(c => c.name === 'role')) {
-    sqlite.exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'completo'");
-  }
+  const userColumns = (sqlite.prepare('PRAGMA table_info(users)').all() as { name: string }[]).map(c => c.name);
+  if (!userColumns.includes('role')) sqlite.exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'completo'");
+  if (!userColumns.includes('access')) sqlite.exec("ALTER TABLE users ADD COLUMN access TEXT NOT NULL DEFAULT '[]'");
 
   /** Daily copy: the database (last 14 days) and any document not copied yet (documents never change). */
   function dailyCopy() {

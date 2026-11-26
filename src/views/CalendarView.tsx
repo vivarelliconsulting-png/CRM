@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Bell, ChevronLeft, ChevronRight, X } from 'lucide-react';
-import { glassBtn, pageHeader, pageTitle, panel } from '../ui.tsx';
+import { field, ghostBtn, glassBtn, pageHeader, pageTitle, panel, primaryBtn } from '../ui.tsx';
+import { api } from '../api.ts';
+import { type GEvent } from '../gcal.ts';
 import { dateKey, load, monthGrid, newId, save, type Activity, type Deal, type DueStatus, type Project, type Task } from '../logic.ts';
 import { type Invoice } from '../billing.ts';
 import { ALERT_OFFSETS, calendarEntries, entryOrder, offsetLabel, weekDays, type Alert, type CalEntry } from '../calendar.ts';
@@ -29,6 +31,9 @@ const STEP_LABEL: Record<Mode, [string, string]> = {
   mese: ['Mese precedente', 'Mese successivo'],
 };
 
+type Source = 'crm' | 'google';
+const SOURCES: [Source, string][] = [['crm', 'Scadenze CRM'], ['google', 'Il mio Google']];
+
 const WEEKDAYS = ['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'];
 const CHIP: Record<DueStatus, string> = {
   overdue: 'border-late text-late font-semibold',
@@ -43,11 +48,14 @@ function askNotifications() {
   if (typeof Notification !== 'undefined' && Notification.permission === 'default') void Notification.requestPermission();
 }
 
-export function CalendarView({ activities, deals, tasks, projects, now, onOpenDeal, onOpenTask, onOpenProject, invoices, onOpenInvoice, embedded = false, alerts }: Props) {
+export function CalendarView({ activities, deals, tasks, projects, now, onOpenDeal, onOpenTask, onOpenProject, invoices, onOpenInvoice, embedded = false, alerts: crmAlerts }: Props) {
   const [mode, setMode] = useState<Mode>(() => (embedded ? 'mese' : load<Mode>('affari.calVista', 'mese')));
   useEffect(() => { if (!embedded) save('affari.calVista', mode); }, [mode, embedded]);
   const [cursor, setCursor] = useState(() => new Date(now.getFullYear(), now.getMonth(), now.getDate()));
   const [showDone, setShowDone] = useState(false);
+  const [source, setSource] = useState<Source>(() => (embedded ? 'crm' : load<Source>('affari.calFonte', 'crm')));
+  useEffect(() => { if (!embedded) save('affari.calFonte', source); }, [source, embedded]);
+  const alerts = source === 'crm' ? crmAlerts : undefined; // reminders are for the CRM's own deadlines
 
   const dealById = new Map(deals.map(d => [d.id, d]));
   const open = (e: CalEntry) => {
@@ -59,14 +67,39 @@ export function CalendarView({ activities, deals, tasks, projects, now, onOpenDe
       const t = tasks.find(x => x.id === e.id);
       if (t) onOpenTask(t);
     } else if (e.kind === 'project') onOpenProject(e.id);
+    else if (e.kind === 'google') window.open(`https://calendar.google.com/calendar/r/day/${e.day.replaceAll('-', '/')}`, '_blank', 'noopener');
     else {
       const inv = invoices.find(x => x.id === e.id);
       if (inv) onOpenInvoice(inv);
     }
   };
 
+  const today = dateKey(now);
+  const week = weekDays(cursor);
+  const grid = monthGrid(cursor.getFullYear(), cursor.getMonth());
+  const [from, to] = (mode === 'mese' ? [grid[0], grid[grid.length - 1]] : mode === 'settimana' ? [week[0], week[6]] : [cursor, cursor]).map(dateKey);
+  const [gcal, setGcal] = useState<{ connected: boolean; events: GEvent[]; error?: string } | null>(null);
+  const [reload, setReload] = useState(0);
+  useEffect(() => {
+    if (source !== 'google') return;
+    let live = true;
+    api<{ connected: boolean; events: GEvent[] }>(`/api/me/gcal/events?from=${from}&to=${to}`)
+      .then(r => live && setGcal(r))
+      .catch((err: Error) => live && setGcal({ connected: true, events: [], error: err.message }));
+    return () => { live = false; };
+  }, [source, from, to, reload]);
+  const disconnect = async () => {
+    await api('/api/me/gcal', { method: 'DELETE' }).catch(() => {});
+    setReload(n => n + 1);
+  };
+  const googleEntries = (gcal?.events ?? []).map((g): CalEntry => ({
+    key: `google:${g.id}`, kind: 'google', id: g.id, day: g.day, time: g.time, status: g.day === today ? 'today' : 'future',
+    label: g.time ? `${g.time} ${g.title}` : g.title, sub: g.where || (g.time ? `fino alle ${g.end}` : 'Tutto il giorno'),
+    aria: `${g.title}${g.time ? `, dalle ${g.time} alle ${g.end}` : ', tutto il giorno'}${g.where ? `, ${g.where}` : ''}, apre Google Calendar`,
+  }));
+
   const byDay = new Map<string, CalEntry[]>();
-  for (const e of calendarEntries({ activities, deals, tasks, projects, invoices }, now)) {
+  for (const e of source === 'google' ? googleEntries : calendarEntries({ activities, deals, tasks, projects, invoices }, now)) {
     if (!showDone && e.status === 'done') continue;
     byDay.set(e.day, [...(byDay.get(e.day) ?? []), e]);
   }
@@ -81,9 +114,6 @@ export function CalendarView({ activities, deals, tasks, projects, now, onOpenDe
   };
   const removeAlert = (id: string) => alerts?.onChange(alerts.list.filter(a => a.id !== id));
 
-  const today = dateKey(now);
-  const week = weekDays(cursor);
-  const grid = monthGrid(cursor.getFullYear(), cursor.getMonth());
   const title =
     mode === 'giorno'
       ? cursor.toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
@@ -172,6 +202,20 @@ export function CalendarView({ activities, deals, tasks, projects, now, onOpenDe
             <ChevronRight className="w-5 h-5" />
           </button>
         </div>
+        {!embedded && (
+          <div role="group" aria-label="Calendario da mostrare" className="glass rounded p-1 flex gap-1">
+            {SOURCES.map(([s, label]) => (
+              <button
+                key={s}
+                onClick={() => setSource(s)}
+                aria-pressed={source === s}
+                className={`h-8 px-3 rounded font-semibold ${source === s ? 'bg-white text-ink shadow-sm' : 'text-white hover:bg-white/15'}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
         <div role="group" aria-label="Vista del calendario" className="glass rounded p-1 flex gap-1">
           {MODES.map(([m, label]) => (
             <button
@@ -185,13 +229,19 @@ export function CalendarView({ activities, deals, tasks, projects, now, onOpenDe
           ))}
         </div>
         <h2 className="text-xl font-semibold capitalize" aria-live="polite">{title}</h2>
-        <label className="ml-auto flex items-center gap-2">
+        {source === 'crm' && <label className="ml-auto flex items-center gap-2">
           <input type="checkbox" checked={showDone} onChange={e => setShowDone(e.target.checked)} className="w-5 h-5 accent-[#2fc6f6]" />
           Mostra anche le cose fatte
-        </label>
+        </label>}
       </header>
 
+      {source === 'google' && gcal?.connected === false ? (
+        <main className="flex-1 px-4 sm:px-6 pb-6">
+          <GoogleConnect onDone={() => setReload(n => n + 1)} />
+        </main>
+      ) : (
       <main className="flex-1 px-4 sm:px-6 pb-6">
+        {source === 'google' && gcal?.error && <p role="alert" className={`${panel} mb-4 p-3 text-late font-semibold`}>{gcal.error}</p>}
         {mode === 'mese' && (
           <>
             <div className="hidden md:grid grid-cols-7 rounded-md bg-line gap-px overflow-hidden shadow-[0_1px_2px_rgb(0_0_0/0.12)]">
@@ -271,7 +321,13 @@ export function CalendarView({ activities, deals, tasks, projects, now, onOpenDe
           </div>
         )}
 
-        {byDay.size === 0 && mode !== 'giorno' && (
+        {source === 'google' && gcal?.connected && (
+          <p className="mt-4 text-sm text-white/85 flex flex-wrap items-center gap-2">
+            Il tuo Google Calendar, in sola lettura: per cambiare un evento cliccalo e si apre Google.
+            <button onClick={() => void disconnect()} className="underline font-semibold hover:no-underline">Scollega</button>
+          </p>
+        )}
+        {byDay.size === 0 && mode !== 'giorno' && source === 'crm' && (
           <p className="hidden md:block mt-4 text-white/85">
             Niente da mostrare in calendario: qui compaiono le attività degli affari e le scadenze di incarichi e progetti.
           </p>
@@ -280,7 +336,56 @@ export function CalendarView({ activities, deals, tasks, projects, now, onOpenDe
           <p className="mt-4 text-sm text-white/80">Per impostare un avviso su una scadenza, apri il giorno cliccando sul suo numero.</p>
         )}
       </main>
+      )}
     </>
+  );
+}
+
+/** Linking someone's own Google Calendar through its secret iCal address: no Google account setup needed. */
+function GoogleConnect({ onDone }: { onDone: () => void }) {
+  const [address, setAddress] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async (ev: FormEvent) => {
+    ev.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await api('/api/me/gcal', { method: 'PUT', body: { address: address.trim() } });
+      onDone();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form onSubmit={e => void submit(e)} className={`${panel} p-4 sm:p-6 max-w-2xl space-y-4 text-ink`}>
+      <h2 className="text-xl font-semibold">Collega il tuo Google Calendar</h2>
+      <ol className="list-decimal pl-5 space-y-1 text-ink-2">
+        <li>Apri <a href="https://calendar.google.com/calendar/r/settings" target="_blank" rel="noopener noreferrer" className="underline text-ink">le impostazioni di Google Calendar</a> dal computer.</li>
+        <li>A sinistra, sotto «Impostazioni dei miei calendari», scegli il tuo calendario.</li>
+        <li>In «Integra calendario» copia l'«Indirizzo segreto in formato iCal» e incollalo qui.</li>
+      </ol>
+      <label className="block space-y-1">
+        <span className="font-semibold">Indirizzo segreto in formato iCal</span>
+        <input
+          value={address}
+          onChange={e => setAddress(e.target.value)}
+          required
+          type="url"
+          autoComplete="off"
+          placeholder="https://calendar.google.com/calendar/ical/…/private-…/basic.ics"
+          className={field}
+        />
+      </label>
+      <p className="text-sm text-ink-2">Lo vedi solo tu e resta sul server del CRM. Gli eventi si leggono, non si modificano da qui.</p>
+      {error && <p role="alert" className="text-late font-semibold">{error}</p>}
+      <div className="flex gap-2">
+        <button type="submit" disabled={busy} className={primaryBtn}>{busy ? 'Collego…' : 'Collega'}</button>
+        <a href="https://support.google.com/calendar/answer/37648" target="_blank" rel="noopener noreferrer" className={`${ghostBtn} flex items-center`}>Aiuto di Google</a>
+      </div>
+    </form>
   );
 }
 

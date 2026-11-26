@@ -120,16 +120,20 @@ export const mergeLists = (saved: Partial<Lists> | undefined): Lists => ({ ...LI
 
 // ---- Roles ---------------------------------------------------------------------------
 
-export type Role = 'admin' | 'completo' | 'propri' | 'lettura';
+export type Role = 'admin' | 'completo' | 'propri' | 'lettura' | 'esterno';
 export const ROLE_LABELS: Record<Role, string> = {
   admin: 'Amministratore',
   completo: 'Accesso completo',
   propri: 'Solo i propri affari e lead',
   lettura: 'Sola lettura',
+  esterno: 'Esterno',
 };
 export const ROLE_HELP: Record<Role, string> = {
   admin: 'Vede e modifica tutto; gestisce utenti, backup, pipeline, regole, campi e impostazioni.',
   completo: 'Vede e modifica tutti i dati; non gestisce utenti e impostazioni.',
   propri: 'Vede e modifica solo gli affari e i lead di cui è responsabile; contatti, aziende e progetti restano visibili a tutti. Elimina solo i contatti e le aziende di cui è responsabile; non modifica dipendenti, prodotti, flussi, modelli, risorse e fatture senza affare.',
   lettura: 'Vede tutto ma non può modificare nulla.',
+  esterno: 'Vede solo i contenuti indicati, in sola lettura.',
 };
+/** Roles that cannot change anything: the server refuses their writes, the screen hides what it can. */
+export const isReadOnly = (role: Role) => role === 'lettura' || role === 'esterno';
