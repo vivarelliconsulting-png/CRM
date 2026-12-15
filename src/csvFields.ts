@@ -115,6 +115,7 @@ export const TASK_FIELDS: CsvField[] = [
   f('projectNumber', 'Nr. progetto', 'numero progetto', 'progetto nr.', 'project number'),
   f('title', 'Titolo', 'task', 'incarico', 'nome', 'title'),
   f('group', 'Gruppo', 'gruppo di lavoro', 'group'),
+  f('description', 'Descrizione', 'description', 'note', 'dettagli'),
   f('status', 'Stato', 'status'),
   f('startDate', "Data d'inizio", 'data inizio', 'inizio', 'start date'),
   f('due', 'Data di fine', 'scadenza', 'data fine', 'due'),

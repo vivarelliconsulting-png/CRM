@@ -80,6 +80,14 @@ function Root() {
   );
 }
 
+// The Service Worker (public/sw.js) makes the CRM installable and quick to open; only in the built app, where it can update with each build.
+// Browsers allow it only over https or on localhost: opened by the server's address on the office network (http://192.168…) it is simply skipped.
+if (import.meta.env.PROD && 'serviceWorker' in navigator && window.isSecureContext) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {}); // without it the CRM works the same, just not installable
+  });
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <Root />

@@ -107,7 +107,7 @@ export const timelineEntry = (ownerType: TimelineOwner, ownerId: string, by: str
 
 /** Human-readable list of the fields that differ between two versions of a deal. */
 /** What changed in a task, for its chat (Bitrix24's task history): one line per changed field. */
-export function describeTaskChanges(before: Task, after: Task, names: { employee: (id: string) => string; project: (id: string) => string }): string[] {
+export function describeTaskChanges(before: Task, after: Task, names: { employee: (id: string) => string; project: (id: string) => string; task?: (id: string) => string }): string[] {
   const out: string[] = [];
   const day = (s?: string) => (s ? new Date(`${s}T12:00`).toLocaleDateString('it-IT') : 'nessuna');
   const people = (ids: string[] = []) => ids.map(names.employee).filter(Boolean).join(', ') || 'nessuno';
@@ -120,10 +120,78 @@ export function describeTaskChanges(before: Task, after: Task, names: { employee
   if (before.projectId !== after.projectId) out.push(`progetto: ${names.project(after.projectId) || 'nessuno'}`);
   if (!same(before.participantIds, after.participantIds)) out.push(`partecipanti: ${people(after.participantIds)}`);
   if (!same(before.observerIds, after.observerIds)) out.push(`osservatori: ${people(after.observerIds)}`);
+  if (!same(before.dependsOn, after.dependsOn)) out.push(`dipende da: ${(after.dependsOn ?? []).map(id => `«${names.task?.(id) ?? '?'}»`).join(', ') || 'nessuno'}`);
   const ticks = (t: Task) => `${(t.checklist ?? []).filter(i => i.done).length}/${(t.checklist ?? []).length}`;
   if (ticks(before) !== ticks(after)) out.push(`checklist: ${ticks(after)} fatte`);
   return out;
 }
+
+// ---- Task dependencies -------------------------------------------------------
+
+/** The tasks `task` still waits on: those it depends on that are not done. */
+export const blockersOf = (task: Task, tasks: Task[]) =>
+  (task.dependsOn ?? []).flatMap(id => tasks.filter(t => t.id === id && t.status !== 'fatto'));
+
+/** The tasks that depend on `task` (whatever their status). */
+export const dependentsOf = (task: Task, tasks: Task[]) => tasks.filter(t => t.id !== task.id && (t.dependsOn?.includes(task.id) ?? false));
+
+/** Whether making `taskId` depend on `depId` closes a loop (A waits on B that, through others, waits on A). */
+export function createsCycle(tasks: Task[], taskId: string, depId: string): boolean {
+  const byId = new Map(tasks.map(t => [t.id, t]));
+  const seen = new Set<string>();
+  const stack = [depId];
+  while (stack.length) {
+    const id = stack.pop()!;
+    if (id === taskId) return true;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    stack.push(...(byId.get(id)?.dependsOn ?? []));
+  }
+  return false;
+}
+
+/** The open tasks that finishing `doneId` frees: it was the last thing they waited on. */
+export const unblockedBy = (doneId: string, tasks: Task[]) =>
+  tasks.filter(t => t.status !== 'fatto' && t.dependsOn?.includes(doneId) && blockersOf(t, tasks).every(b => b.id === doneId));
+
+/** Copies of tasks (e.g. from a model) keep their dependencies among themselves; links to tasks not copied are dropped. */
+export function copyDependencies(copies: Task[], newIdOf: Map<string, string>): Task[] {
+  return copies.map(t => {
+    const deps = (t.dependsOn ?? []).flatMap(id => (newIdOf.has(id) ? [newIdOf.get(id)!] : []));
+    return { ...t, dependsOn: deps.length ? deps : undefined };
+  });
+}
+
+// ---- Following tasks ---------------------------------------------------------
+
+/** Gives the task to `assigneeId`. Whoever hands it to someone else starts following it (as an observer), to see how it goes. */
+export function assignTask(task: Task, assigneeId: string, by: string): Task {
+  const observers = (task.observerIds ?? []).filter(id => id !== assigneeId);
+  if (by && assigneeId && assigneeId !== by && !observers.includes(by)) observers.push(by);
+  return { ...task, assigneeId, observerIds: observers };
+}
+
+/** Starts or stops following a task (observerIds). Its assignee always follows it. */
+export const followTask = (task: Task, who: string, on: boolean): Task =>
+  ({ ...task, observerIds: on ? [...new Set([...(task.observerIds ?? []), who])] : (task.observerIds ?? []).filter(id => id !== who) });
+
+/** Whose updates reach `who`: the tasks they are assigned or observe. */
+export const followsTask = (task: Task, who: string) => !!who && (task.assigneeId === who || (task.observerIds?.includes(who) ?? false));
+
+/** For each task `who` follows: its newest history entry, and how many entries by others came after `who` last looked
+ *  (`seen[taskId]`, or `since` for a task never opened since following began). */
+export function taskUpdates(tasks: Task[], timeline: TimelineEntry[], who: string, seen: Record<string, number>, since: number) {
+  const out = new Map<string, { last?: TimelineEntry; unread: number }>();
+  for (const t of tasks) if (followsTask(t, who)) out.set(t.id, { unread: 0 });
+  for (const e of timeline) {
+    const u = e.ownerType === 'task' ? out.get(e.ownerId) : undefined;
+    if (!u) continue;
+    if (!u.last || e.at > u.last.at) u.last = e;
+    if (e.by !== who && e.at > (seen[e.ownerId] ?? since)) u.unread++;
+  }
+  return out;
+}
+
 
 export function describeDealChanges(before: Deal, after: Deal, names: { client: (id: string) => string; company: (id: string) => string; owner: (id: string) => string }): string[] {
   const out: string[] = [];
@@ -473,6 +541,7 @@ export function taskFromImport(r: Record<string, string>, employees: Employee[])
   const assignee = employees.find(e => key(e.name) === key((r.assignee ?? '').split(/[,;]/)[0]));
   return {
     title: squash(r.title),
+    description: (r.description ?? '').trim() || undefined,
     status,
     due: importDate(r.due),
     startDate: importDate(r.startDate) || undefined,

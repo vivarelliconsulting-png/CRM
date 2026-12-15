@@ -210,6 +210,7 @@ export interface Task {
   id: string;
   projectId: string; // '' = a standalone task, Teamleader's "Task" outside any project
   title: string;
+  description?: string; // free text, e.g. Teamleader's task description
   status: TaskStatus;
   due: string; // "YYYY-MM-DD" or ''
   startDate?: string; // "YYYY-MM-DD", for the project timeline
@@ -221,6 +222,7 @@ export interface Task {
   flowId?: string; // the flow it came through, if any
   group?: string; // work-breakdown group of its project; missing or unknown = "Senza gruppo"
   completedAt?: number; // when it was marked done, for the flow's efficiency
+  dependsOn?: string[]; // tasks of the same project that must be done first (they block this one)
   order?: number; // position inside its work-breakdown group; missing = after the ordered ones
   workType?: string; // Teamleader's "Tipo di lavoro", free text
   cost?: number; // euro

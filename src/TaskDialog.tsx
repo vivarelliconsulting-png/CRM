@@ -1,15 +1,16 @@
 import { useState } from 'react';
-import { Trash2, Check, Plus, X } from 'lucide-react';
+import { Trash2, Check, Plus, X, Lock } from 'lucide-react';
 import { TASK_COLUMNS, TASK_BILLING_LABELS, newId, type Doc, type Employee, type Project, type Task, type TaskBilling, type TaskPriority, type TaskStatus, type ChecklistItem } from './logic.ts';
 import { Attachments } from './Attachments.tsx';
 import { Timeline } from './Timeline.tsx';
-import type { TimelineEntry } from './crm.ts';
+import { blockersOf, createsCycle, dependentsOf, type TimelineEntry } from './crm.ts';
 import { Modal, Field, field, primaryBtn, ghostBtn } from './ui.tsx';
 
 interface Props {
   task: Task;
   isNew: boolean;
   projects: Project[];
+  tasks: Task[]; // all of them: the same project's are offered as dependencies
   workTypes: string[]; // ones already used, offered as suggestions
   employees: Employee[];
   docs: Doc[];
@@ -23,7 +24,7 @@ interface Props {
   onClose: () => void;
 }
 
-export function TaskDialog({ task, isNew, projects, workTypes, employees, docs, timeline, onComment, onUpload, onOpenDoc, onDeleteDoc, onSave, onDelete, onClose }: Props) {
+export function TaskDialog({ task, isNew, projects, tasks, workTypes, employees, docs, timeline, onComment, onUpload, onOpenDoc, onDeleteDoc, onSave, onDelete, onClose }: Props) {
   const [draft, setDraft] = useState(task);
   const [newItem, setNewItem] = useState('');
   const set = <K extends keyof Task>(key: K, value: Task[K]) => setDraft(t => ({ ...t, [key]: value }));
@@ -54,6 +55,9 @@ export function TaskDialog({ task, isNew, projects, workTypes, employees, docs, 
           <Field label="Titolo" className="sm:col-span-2">
             <input required autoFocus value={draft.title} onChange={e => set('title', e.target.value)} className={field} />
           </Field>
+          <Field label="Descrizione" className="sm:col-span-2">
+            <textarea rows={3} value={draft.description ?? ''} onChange={e => set('description', e.target.value || undefined)} className={`${field} h-auto py-2`} />
+          </Field>
           <Field label="Progetto" className="sm:col-span-2">
             <select value={draft.projectId} onChange={e => set('projectId', e.target.value)} className={field}>
               <option value="">Nessun progetto</option>
@@ -69,6 +73,44 @@ export function TaskDialog({ task, isNew, projects, workTypes, employees, docs, 
                   {groups.map(g => <option key={g} value={g}>{g}</option>)}
                 </select>
               </Field>
+            );
+          })()}
+          {draft.projectId && (() => {
+            // Other tasks of the project, in work-breakdown order; one that already waits (even indirectly) on this would make a loop.
+            const others = tasks
+              .filter(t => t.projectId === draft.projectId && t.id !== draft.id)
+              .sort((a, b) => (a.group ?? '').localeCompare(b.group ?? '') || (a.order ?? 1e9) - (b.order ?? 1e9) || a.createdAt - b.createdAt);
+            const deps = draft.dependsOn ?? [];
+            const withDraft = [...tasks.filter(t => t.id !== draft.id), draft];
+            const waiting = blockersOf(draft, tasks);
+            const blocks = dependentsOf(draft, tasks).filter(t => t.status !== 'fatto');
+            const setDeps = (ids: string[]) => set('dependsOn', ids.length ? ids : undefined);
+            return (
+              <fieldset className="sm:col-span-2">
+                <legend className="font-semibold mb-1">Dipende da</legend>
+                <p className="text-sm text-ink-2 mb-2">
+                  {waiting.length
+                    ? <span className="inline-flex items-center gap-1 text-late font-semibold"><Lock className="w-4 h-4" aria-hidden />Bloccato: aspetta {waiting.map(t => `«${t.title}»`).join(', ')}.</span>
+                    : 'Spunta gli incarichi che devono essere finiti prima di questo.'}
+                  {blocks.length > 0 && <span className="block">Questo incarico blocca: {blocks.map(t => `«${t.title}»`).join(', ')}.</span>}
+                </p>
+                {others.length === 0 ? <p className="text-sm text-muted">Il progetto non ha altri incarichi.</p> : (
+                  <div className="max-h-48 overflow-y-auto rounded border border-line divide-y divide-line">
+                    {others.map(t => {
+                      const on = deps.includes(t.id);
+                      const loop = !on && createsCycle(withDraft, draft.id, t.id);
+                      return (
+                        <label key={t.id} className={`flex items-center gap-2 px-2 py-1.5 text-sm ${loop ? 'text-muted' : 'hover:bg-[#f6f7f4]'}`} title={loop ? `Non si può: «${t.title}» aspetta già questo incarico` : undefined}>
+                          <input type="checkbox" checked={on} disabled={loop} onChange={e => setDeps(e.target.checked ? [...deps, t.id] : deps.filter(id => id !== t.id))} className="w-4 h-4 accent-[#2067b0]" />
+                          <span className={`flex-1 ${t.status === 'fatto' ? 'line-through text-muted' : ''}`}>{t.title}</span>
+                          {t.group && <span className="text-xs text-ink-2">{t.group}</span>}
+                          {loop && <span className="text-xs">aspetta questo</span>}
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </fieldset>
             );
           })()}
           <Field label="Stato">

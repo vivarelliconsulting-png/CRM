@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Plus, ArrowLeft, Pencil, CalendarDays, Bookmark, X, Paperclip } from 'lucide-react';
+import { Plus, ArrowLeft, Pencil, CalendarDays, Bookmark, X, Paperclip, Eye, Lock } from 'lucide-react';
+import { blockersOf, dependentsOf } from '../crm.ts';
 import { INVOICE_STATE_LABELS, invoiceState, type Invoice } from '../billing.ts';
 import {
   TASK_COLUMNS, projectProgress, deadlineStatus, PROJECT_STATUS_LABELS, PROJECT_BILLING_LABELS, TASK_BILLING_LABELS, load, save, dateKey, formatEuro, formatEuroCents,
@@ -7,6 +8,7 @@ import {
 } from '../logic.ts';
 import { downloadCsv, ExportButton, ImportButton } from '../Bulk.tsx';
 import { PROJECT_FIELDS, notProjectFile } from '../csvFields.ts';
+import { TeamleaderImportButton } from '../TeamleaderImport.tsx';
 import { primaryBtn, glassBtn, panel, pageHeader, pageTitle, GlassSearch, DUE_STYLE, Avatar } from '../ui.tsx';
 
 interface Props {
@@ -32,8 +34,15 @@ interface Props {
   /** Puts the tasks in `group`, in the given order. */
   onArrangeTasks: (taskIds: string[], group: string | undefined) => void;
   onImport: (rows: Record<string, string>[]) => number;
+  onImportTeamleader: (projects: Record<string, string>[], tasks: Record<string, string>[]) => string;
+  canFetchTeamleader: boolean;
   docs: Doc[];
   onUploadTaskFiles: (taskId: string, files: File[]) => void;
+  meId: string;
+  /** Gives the task to an employee ('' = nobody). */
+  onAssignTask: (taskId: string, assigneeId: string) => void;
+  /** Starts or stops following the task's progress. */
+  onFollowTask: (taskId: string, on: boolean) => void;
 }
 
 const formatDay = (day: string) => new Date(`${day}T12:00`).toLocaleDateString('it-IT', { day: 'numeric', month: 'short', year: 'numeric' });
@@ -119,6 +128,7 @@ export function Projects(props: Props) {
         <p className="ml-auto">{rows.length} progetti</p>
         <ExportButton onClick={exportRows} />
         <ImportButton what="progetti" fields={PROJECT_FIELDS} onImport={props.onImport} wrongFile={notProjectFile} />
+        <TeamleaderImportButton canFetch={props.canFetchTeamleader} onImport={props.onImportTeamleader} />
       </header>
       <main className="flex-1 px-4 sm:px-6 pb-6">
         {projects.length === 0 ? (
@@ -605,7 +615,7 @@ function TaskTimeline({ project, own, now, onOpenTask }: { project: Project; own
   );
 }
 
-function WorkBreakdown({ project, own, employeeById, now, onOpenTask, onMoveTask, onQuickAddTask, onUpdateProject, onArrangeTasks, docs, onUploadTaskFiles }: Props & { project: Project; own: Task[]; employeeById: Map<string, Employee> }) {
+function WorkBreakdown({ project, own, employeeById, employees, meId, now, onOpenTask, onMoveTask, onQuickAddTask, onUpdateProject, onArrangeTasks, docs, onUploadTaskFiles, onAssignTask, onFollowTask }: Props & { project: Project; own: Task[]; employeeById: Map<string, Employee> }) {
   const groups = project.groups ?? [];
   const [adding, setAdding] = useState<string | null>(null); // group name ('' = no group) with the inline form open
   const [dragOver, setDragOver] = useState<string | null>(null); // group being hovered while dragging a task
@@ -615,6 +625,7 @@ function WorkBreakdown({ project, own, employeeById, now, onOpenTask, onMoveTask
   const fileCount = new Map<string, number>();
   for (const d of docs) if (d.ownerType === 'task') fileCount.set(d.ownerId, (fileCount.get(d.ownerId) ?? 0) + 1);
   const sections = taskSections(groups, own);
+  const staff = [...employees].sort((a, b) => a.name.localeCompare(b.name));
 
   /** Moves the dragged task into `list` (the group `name`) at position `at`, or at the end. */
   const drop = (e: React.DragEvent, name: string, list: Task[], at = list.length) => {
@@ -654,13 +665,13 @@ function WorkBreakdown({ project, own, employeeById, now, onOpenTask, onMoveTask
       <div aria-hidden className="hidden md:flex items-center gap-3 px-3 text-xs font-semibold uppercase text-muted">
         <span className="w-4" />
         <span className="flex-1 min-w-40">Titolo</span>
-        <span className="w-40">Partecipanti</span>
+        <span className="w-40">Responsabile</span>
         <span className="w-24">Stato</span>
         <span className="w-28">Data di fine</span>
         <span className="w-32">Tipo di lavoro</span>
         <span className="w-24 text-right">Costo</span>
         <span className="w-40">Metodo di fatturazione</span>
-        <span className="w-16" />
+        <span className="w-24" />
       </div>
       {sections.map(({ name, list }) => {
         const done = list.filter(t => t.status === 'fatto').length;
@@ -727,8 +738,39 @@ function WorkBreakdown({ project, own, employeeById, now, onOpenTask, onMoveTask
                       aria-label={`Completato: ${t.title}`}
                       className="w-4 h-4 accent-[#2067b0]"
                     />
-                    <button onClick={() => onOpenTask(t)} className={`flex-1 min-w-40 text-left hover:underline ${t.status === 'fatto' ? 'text-muted line-through' : 'text-ink'}`}>{t.title}</button>
-                    <span className="w-40 text-sm text-ink-2 truncate">{owner?.name ?? '—'}</span>
+                    <span className="flex-1 min-w-40 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <button onClick={() => onOpenTask(t)} className={`text-left hover:underline ${t.status === 'fatto' ? 'text-muted line-through' : 'text-ink'}`}>{t.title}</button>
+                      {(() => {
+                        // Who stops whom: a blocked task names what it waits on; an open one that others wait on says how many.
+                        const waiting = t.status === 'fatto' ? [] : blockersOf(t, own);
+                        const holding = t.status === 'fatto' ? [] : dependentsOf(t, own).filter(d => d.status !== 'fatto');
+                        return (
+                          <>
+                            {waiting.length > 0 && (
+                              <button onClick={() => onOpenTask(t)} title={`Bloccato: aspetta ${waiting.map(w => `«${w.title}»`).join(', ')}`}
+                                className="inline-flex items-center gap-1 px-1.5 rounded bg-[#fde8e7] text-late text-xs font-semibold">
+                                <Lock className="w-3 h-3" aria-hidden />
+                                Aspetta {waiting.length === 1 ? `«${waiting[0].title.length > 30 ? `${waiting[0].title.slice(0, 30)}…` : waiting[0].title}»` : `${waiting.length} incarichi`}
+                              </button>
+                            )}
+                            {holding.length > 0 && (
+                              <span title={`Blocca ${holding.map(h => `«${h.title}»`).join(', ')}`} className="px-1.5 rounded bg-[#fff1c7] text-today text-xs font-semibold">
+                                Blocca {holding.length}
+                              </span>
+                            )}
+                          </>
+                        );
+                      })()}
+                    </span>
+                    <select
+                      value={owner ? t.assigneeId : ''}
+                      onChange={e => onAssignTask(t.id, e.target.value)}
+                      aria-label={`Responsabile di ${t.title}`}
+                      className={`w-40 h-7 px-1 rounded border border-line bg-white text-sm truncate ${owner ? '' : 'text-muted'}`}
+                    >
+                      <option value="">Non assegnato</option>
+                      {staff.map(e => <option key={e.id} value={e.id}>{e.name}{e.id === meId ? ' (tu)' : ''}</option>)}
+                    </select>
                     <select
                       value={t.status}
                       onChange={e => onMoveTask(t.id, e.target.value as TaskStatus)}
@@ -742,12 +784,26 @@ function WorkBreakdown({ project, own, employeeById, now, onOpenTask, onMoveTask
                     <span className="w-32 text-sm truncate">{t.workType ?? '—'}</span>
                     <span className="w-24 text-sm text-right tabular-nums">{formatEuroCents(t.cost ?? 0)}</span>
                     <span className="w-40 text-sm truncate">{t.billing ? TASK_BILLING_LABELS[t.billing] : '—'}</span>
-                    <span className="w-16 flex items-center justify-end gap-0.5 text-sm">
+                    <span className="w-24 flex items-center justify-end gap-0.5 text-sm">
                       {fileCount.get(t.id) ? (
                         <button onClick={() => onOpenTask(t)} className="px-1 rounded text-link font-semibold hover:underline" aria-label={`${fileCount.get(t.id)} file allegati a ${t.title}: apri`}>
                           {fileCount.get(t.id)}
                         </button>
                       ) : null}
+                      {meId && t.assigneeId !== meId && (() => {
+                        const following = t.observerIds?.includes(meId) ?? false;
+                        return (
+                          <button
+                            onClick={() => onFollowTask(t.id, !following)}
+                            aria-pressed={following}
+                            title={following ? 'Lo segui: i suoi aggiornamenti ti arrivano in Task › Che seguo. Clicca per smettere.' : "Segui l'andamento di questo incarico"}
+                            aria-label={following ? `Smetti di seguire ${t.title}` : `Segui ${t.title}`}
+                            className={`p-1.5 rounded hover:bg-paper ${following ? 'text-link' : 'text-ink-2 opacity-50 hover:opacity-100 hover:text-link'}`}
+                          >
+                            <Eye className="w-4 h-4" aria-hidden />
+                          </button>
+                        );
+                      })()}
                       <button
                         onClick={() => { setPickFor(t.id); filePicker.current?.click(); }}
                         title="Allega file (o trascinali sulla riga)"
