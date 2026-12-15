@@ -1,0 +1,20 @@
+// GitHub Codespaces: the CRM runs in a GitHub machine and opens in the browser (Code › Codespaces › Create codespace).
+// On every start it installs what is missing, builds the app and starts the server on port 3100 (see start-crm.sh).
+// Data and documents stay in this codespace's data folder: it is a CRM of its own, separate from the office one.
+{
+  "name": "iOGestisco",
+  "image": "mcr.microsoft.com/devcontainers/base:bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": { "version": "24" }
+  },
+  "containerEnv": { "TZ": "Europe/Rome" },
+  "postStartCommand": "bash .devcontainer/start-crm.sh",
+  "forwardPorts": [3100],
+  "portsAttributes": {
+    "3100": { "label": "iOGestisco", "onAutoForward": "openBrowser" }
+  },
+  "hostRequirements": { "cpus": 2 },
+  "customizations": {
+    "codespaces": { "openFiles": ["ISTRUZIONI.md"] }
+  }
+}

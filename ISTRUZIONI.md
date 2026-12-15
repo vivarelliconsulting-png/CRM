@@ -91,3 +91,24 @@ Il codice è lo stesso della versione in ufficio (`server/core.ts`); cambia solo
 - **Aggiornare**: `git push` sul ramo `main`; Netlify compila e pubblica da solo.
 - **Costi**: ogni scheda aperta interroga il server ogni 15 secondi (mai a scheda nascosta), e il database resta acceso finché qualcuno usa il CRM.
   Il piano Free basta per provare; per l'uso quotidiano di più persone serve un piano a pagamento. Controlla i consumi nel pannello di Netlify.
+
+## Versione su GitHub (Codespaces)
+
+Il CRM può girare in una macchina di GitHub e si apre dal browser, senza installare nulla sul computer.
+
+- **Avviare**: su https://github.com/vivarelliconsulting-png/CRM › pulsante verde **Code** › scheda **Codespaces** › **Create codespace** (scegli il ramo che vuoi usare).
+  Alla prima apertura prepara tutto da solo (qualche minuto: `npm ci`, compilazione, avvio); poi apre il CRM in una nuova scheda.
+  Se la scheda non si apre: in basso **Porte** › riga «iOGestisco» (3100) › icona del globo.
+- **Riaprirlo**: github.com › Code › Codespaces › il codespace già creato. Il CRM riparte da solo a ogni avvio.
+  A mano: nel terminale del codespace `bash .devcontainer/start-crm.sh` (registro in `/tmp/crm.log`).
+- **Primo accesso**: alla prima apertura si crea l'amministratore, come sul computer server.
+- **Chi può aprirlo**: l'indirizzo della porta è **privato** (serve il tuo accesso a GitHub). Non renderlo pubblico:
+  prima del primo accesso chiunque avesse l'indirizzo potrebbe crearsi l'amministratore.
+  Per i colleghi: Porte › tasto destro › Visibilità porta › «Organizzazione» (solo se fate parte della stessa organizzazione GitHub).
+- **I dati**: stanno nella cartella `data` di *quel* codespace, separati dal CRM dell'ufficio e da quello su Netlify.
+  Per portarli dall'ufficio: Impostazioni › Scarica backup in ufficio, Impostazioni › Ripristina da backup nel codespace.
+  **Se elimini il codespace, i suoi dati spariscono**: scarica prima un backup. GitHub elimina da solo i codespace non usati da 30 giorni.
+- **Costi**: GitHub dà ogni mese un numero di ore gratuite; il codespace si ferma da solo dopo 30 minuti senza uso
+  (quindi il CRM non resta sempre raggiungibile come in ufficio). Consumi in github.com › Settings › Billing.
+- Da Teamleader qui si importa solo con «Carica file» («Scarica ora» usa il Chrome del computer server).
+- Si può installare come app (l'indirizzo è https): icona di installazione nella barra degli indirizzi.
