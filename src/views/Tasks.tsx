@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { Check, ChevronLeft, ChevronRight, Plus } from 'lucide-react';
-import { TASK_COLUMNS, deadlineStatus, weekRange, dateKey, formatMinutes, type Employee, type Project, type Task } from '../logic.ts';
+import { Check, ChevronLeft, ChevronRight, Eye, Lock, Plus } from 'lucide-react';
+import { TASK_COLUMNS, deadlineStatus, weekRange, dateKey, formatMinutes, relativeTime, type Employee, type Project, type Task } from '../logic.ts';
+import { blockersOf, type TimelineEntry } from '../crm.ts';
 import { primaryBtn, panel, pageHeader, pageTitle, GlassSearch, DUE_STYLE } from '../ui.tsx';
 import { BulkBar, ExportButton, ImportButton, SelectAll, bulkBtn, downloadCsv, useSelection } from '../Bulk.tsx';
 import { TASK_FIELDS, notTaskFile } from '../csvFields.ts';
@@ -17,15 +18,19 @@ interface Props {
   onToggleDone: (task: Task) => void;
   onBulkDone: (ids: string[]) => void;
   onOpenProject: (id: string) => void;
+  /** The tasks you follow (assigned or observed): newest history entry and updates by others you have not opened yet. */
+  news: Map<string, { last?: TimelineEntry; unread: number }>;
+  timelineNames: (employeeId: string) => string;
+  onFollowTask: (taskId: string, on: boolean) => void;
 }
 
-type Scope = 'tutti' | 'scaduti' | 'oggi' | 'settimana';
-const SCOPES: [Scope, string][] = [['tutti', 'Tutti'], ['scaduti', 'Scaduti'], ['oggi', 'Oggi'], ['settimana', 'Questa settimana']];
+type Scope = 'tutti' | 'scaduti' | 'oggi' | 'settimana' | 'seguiti';
+const SCOPES: [Scope, string][] = [['tutti', 'Tutti'], ['scaduti', 'Scaduti'], ['oggi', 'Oggi'], ['settimana', 'Questa settimana'], ['seguiti', 'Che seguo']];
 const PRIORITY_STYLE = { A: 'text-late', B: 'text-ink-2', C: 'text-muted' };
 const formatDay = (day: string) => new Date(`${day}T12:00`).toLocaleDateString('it-IT');
 
 /** Teamleader's "Task": every task, with or without a project, filtered by person, in pages, with the total planned time. */
-export function Tasks({ tasks, projects, employees, meId, now, onOpenTask, onNewTask, onImport, onToggleDone, onBulkDone, onOpenProject }: Props) {
+export function Tasks({ tasks, projects, employees, meId, now, onOpenTask, onNewTask, onImport, onToggleDone, onBulkDone, onOpenProject, news, timelineNames, onFollowTask }: Props) {
   const [scope, setScope] = useState<Scope>('tutti');
   const [person, setPerson] = useState(meId); // like Teamleader, opens on your own tasks
   const [showDone, setShowDone] = useState(false);
@@ -42,17 +47,23 @@ export function Tasks({ tasks, projects, employees, meId, now, onOpenTask, onNew
       case 'scaduti': return deadlineStatus(t.due, t.status === 'fatto', now) === 'overdue';
       case 'oggi': return t.due === today;
       case 'settimana': return t.due >= weekStart && t.due <= weekEnd;
+      case 'seguiti': return news.has(t.id) && t.assigneeId !== meId; // the ones you gave to or watch for others
       default: return true;
     }
   };
   const mineOrAll = tasks.filter(t => !person || t.assigneeId === person);
+  const following = scope === 'seguiti'; // whoever they are assigned to: the person filter does not apply
   const q = query.trim().toLowerCase();
-  const rows = mineOrAll
+  const lastAt = (t: Task) => news.get(t.id)?.last?.at ?? 0;
+  const rows = (following ? tasks : mineOrAll)
     .filter(t => (showDone || t.status !== 'fatto') && matches(scope, t))
     .filter(t => !q || [t.title, t.workType, projectById.get(t.projectId)?.name].some(v => v?.toLowerCase().includes(q)))
-    .sort((a, b) => (a.due || '9999').localeCompare(b.due || '9999') || (a.priority ?? 'B').localeCompare(b.priority ?? 'B'));
-  // Counters show the work still open in each scope, for the chosen person.
-  const count = (s: Scope) => mineOrAll.filter(t => t.status !== 'fatto' && matches(s, t)).length;
+    .sort(following
+      ? (a, b) => lastAt(b) - lastAt(a) // newest news first
+      : (a, b) => (a.due || '9999').localeCompare(b.due || '9999') || (a.priority ?? 'B').localeCompare(b.priority ?? 'B'));
+  // Counters show the work still open in each scope, for the chosen person; "Che seguo" shows its unread updates.
+  const followedNews = tasks.filter(t => matches('seguiti', t)).reduce((n, t) => n + (news.get(t.id)?.unread ?? 0), 0);
+  const count = (s: Scope) => (s === 'seguiti' ? followedNews : mineOrAll.filter(t => t.status !== 'fatto' && matches(s, t)).length);
   const pages = Math.max(1, Math.ceil(rows.length / pageSize));
   const current = Math.min(page, pages - 1); // filters can shrink the list under the page being shown
   const shown = rows.slice(current * pageSize, (current + 1) * pageSize);
@@ -77,7 +88,7 @@ export function Tasks({ tasks, projects, employees, meId, now, onOpenTask, onNew
           <Plus className="w-4 h-4" aria-hidden /> Aggiungi task
         </button>
         <GlassSearch value={query} onChange={v => filter(() => setQuery(v))} placeholder="Titolo, tipo di lavoro o progetto" label="Cerca task" />
-        <select aria-label="Assegnato a" value={person} onChange={e => filter(() => setPerson(e.target.value))} className="glass h-10 px-2 rounded font-semibold [&>option]:text-ink">
+        <select aria-label="Assegnato a" value={person} disabled={following} title={following ? 'In «Che seguo» compaiono gli incarichi di tutti quelli che segui' : undefined} onChange={e => filter(() => setPerson(e.target.value))} className="glass h-10 px-2 rounded font-semibold [&>option]:text-ink">
           <option value="">Tutte le persone</option>
           {[...employees].sort((a, b) => a.name.localeCompare(b.name)).map(e => <option key={e.id} value={e.id}>{e.name}</option>)}
         </select>
@@ -94,7 +105,10 @@ export function Tasks({ tasks, projects, employees, meId, now, onOpenTask, onNew
               className={`h-8 px-3 rounded font-semibold flex items-center gap-1.5 ${scope === key ? 'glass-on' : 'hover:bg-white/10'}`}
             >
               {label}
-              <span className={`min-w-5 h-5 px-1 rounded-full text-xs flex items-center justify-center ${key === 'scaduti' && count(key) ? 'bg-[#ff5752]' : 'bg-white/25'}`}>
+              <span
+                className={`min-w-5 h-5 px-1 rounded-full text-xs flex items-center justify-center ${(key === 'scaduti' || key === 'seguiti') && count(key) ? 'bg-[#ff5752]' : 'bg-white/25'}`}
+                aria-label={key === 'seguiti' ? `${count(key)} aggiornamenti da leggere` : undefined}
+              >
                 {count(key)}
               </span>
             </button>
@@ -141,6 +155,22 @@ export function Tasks({ tasks, projects, employees, meId, now, onOpenTask, onNew
                     <td className="px-3 py-2.5">
                       <button onClick={() => onOpenTask(t)} className={`text-left hover:underline ${done ? 'text-muted line-through' : 'text-ink'}`}>{t.title}</button>
                       {project && <button onClick={() => onOpenProject(project.id)} className="block text-left text-xs text-ink-2 hover:underline">{project.name}</button>}
+                      {!done && (() => {
+                        const waiting = blockersOf(t, tasks);
+                        return waiting.length > 0 && (
+                          <span className="flex items-center gap-1 text-xs text-late font-semibold"><Lock className="w-3 h-3" aria-hidden />Aspetta {waiting.map(w => `«${w.title}»`).join(', ')}</span>
+                        );
+                      })()}
+                      {following && (() => {
+                        const u = news.get(t.id);
+                        if (!u?.last) return <span className="block text-xs text-muted">Nessun aggiornamento</span>;
+                        return (
+                          <span className={`block text-xs ${u.unread ? 'text-ink font-semibold' : 'text-ink-2'}`}>
+                            {u.unread > 0 && <span className="mr-1 px-1.5 rounded-full bg-[#ff5752] text-white">{u.unread} {u.unread === 1 ? 'nuovo' : 'nuovi'}</span>}
+                            {timelineNames(u.last.by) || 'Qualcuno'}: {u.last.text.length > 90 ? `${u.last.text.slice(0, 90)}…` : u.last.text} · {relativeTime(u.last.at, now.getTime())}
+                          </span>
+                        );
+                      })()}
                     </td>
                     <td className="px-3 py-2.5">{nameOf(t.assigneeId) || <span className="text-muted">—</span>}</td>
                     <td className="px-3 py-2.5">{nameOf(t.creatorId) || <span className="text-muted">—</span>}</td>
@@ -156,7 +186,16 @@ export function Tasks({ tasks, projects, employees, meId, now, onOpenTask, onNew
                     <td className="px-3 py-2.5">
                       <span className="inline-flex items-center gap-2 whitespace-nowrap"><span className="w-2.5 h-2.5 rounded-full" style={{ background: col.color }} aria-hidden />{col.name}</span>
                     </td>
-                    <td className="px-3 py-2.5 text-center">
+                    <td className="px-3 py-2.5 text-center whitespace-nowrap">
+                      {t.assigneeId !== meId && (() => {
+                        const on = t.observerIds?.includes(meId) ?? false;
+                        return (
+                          <button onClick={() => onFollowTask(t.id, !on)} aria-pressed={on} aria-label={on ? `Smetti di seguire ${t.title}` : `Segui ${t.title}`} title={on ? 'Smetti di seguire' : "Segui l'andamento"}
+                            className={`w-8 h-8 rounded inline-flex items-center justify-center hover:bg-paper ${on ? 'text-link' : 'text-ink-2 hover:text-link'}`}>
+                            <Eye className="w-4 h-4" aria-hidden />
+                          </button>
+                        );
+                      })()}
                       <button onClick={() => onToggleDone(t)} aria-pressed={done} aria-label={done ? `Riapri ${t.title}` : `Segna come fatto: ${t.title}`} title={done ? 'Riapri' : 'Segna come fatto'}
                         className={`w-8 h-8 rounded inline-flex items-center justify-center ${done ? 'bg-go text-white' : 'text-ink-2 hover:bg-paper hover:text-go'}`}>
                         <Check className="w-4 h-4" aria-hidden />
@@ -169,7 +208,9 @@ export function Tasks({ tasks, projects, employees, meId, now, onOpenTask, onNew
           </table>
           {rows.length === 0 ? (
             <p className="px-4 py-8 text-center text-muted">
-              {tasks.length ? 'Nessun task con questi filtri.' : 'Nessun task. Aggiungine uno con «Aggiungi task», anche senza progetto.'}
+              {following
+                ? 'Non segui ancora nessun incarico di altri. Affidane uno a un collega, o premi l\'occhio accanto a un incarico, per vederne qui l\'andamento.'
+                : tasks.length ? 'Nessun task con questi filtri.' : 'Nessun task. Aggiungine uno con «Aggiungi task», anche senza progetto.'}
             </p>
           ) : (
             <nav aria-label="Pagine" className="flex flex-wrap items-center gap-1 px-3 py-2 border-t border-line">

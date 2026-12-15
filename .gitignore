@@ -20,3 +20,5 @@ crm-*.json
 *.key
 
 .impeccable/hook.cache.json
+
+teamleader-export/

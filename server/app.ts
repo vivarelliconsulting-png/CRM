@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { dateKey } from '../src/logic.ts';
 import { createApi, type Backups, type Db, type Files } from './core.ts';
 import type { Mailer } from './mail.ts';
+import { fetchTeamleader } from './teamleader.ts';
 
 export { ROW_COLLECTIONS, WHOLE_COLLECTIONS, hashPassword, verifyPassword } from './core.ts';
 
@@ -121,6 +122,7 @@ export function createCrmServer({ dataDir, staticDir, mailer }: ServerOptions) {
     beforeRestore: dailyCopy, // keep today's state before replacing it
     mailKey: mailKeyIn(dataDir),
     mailer,
+    teamleader: what => fetchTeamleader(Number(process.env.TEAMLEADER_CDP_PORT) || 9333, what),
     bandi: process.env.BANDI_URL && process.env.BANDI_KEY ? { url: process.env.BANDI_URL, key: process.env.BANDI_KEY } : undefined,
   });
 
@@ -137,7 +139,7 @@ export function createCrmServer({ dataDir, staticDir, mailer }: ServerOptions) {
     }
     if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(root, 'index.html'); // single-page app
     res.writeHead(200, {
-      'Content-Type': MIME[path.extname(file)] ?? 'application/octet-stream',
+      'Content-Type': path.basename(file) === 'manifest.json' ? 'application/manifest+json' : (MIME[path.extname(file)] ?? 'application/octet-stream'),
       'Cache-Control': file.includes(`${path.sep}assets${path.sep}`) ? 'public, max-age=31536000, immutable' : 'no-cache',
     });
     fs.createReadStream(file).pipe(res);

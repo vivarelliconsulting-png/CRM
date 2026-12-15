@@ -91,6 +91,7 @@ export interface ApiOptions {
   mailKey?: string; // encrypts the mailbox passwords; kept outside the database
   mailer?: Mailer; // tests give a fake mailbox
   bandi?: { url: string; key: string }; // BandiMatch, for the grants that fit each company
+  teamleader?: (what: 'projects' | 'quotes') => Promise<unknown>; // reads Teamleader Focus (office server only: needs Chrome on that computer)
 }
 export interface ClientInfo {
   ip: string;
@@ -156,7 +157,7 @@ async function readJson(req: Request, limit = MAX_JSON) {
 export const validPassword = (p: unknown): p is string => typeof p === 'string' && p.length >= 12 && p.length <= 200;
 export const validUsername = (u: unknown): u is string => typeof u === 'string' && /^[\w.@-]{3,40}$/.test(u);
 
-export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, beforeRestore, mailKey, mailer = imapMailer, bandi }: ApiOptions) {
+export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, beforeRestore, mailKey, mailer = imapMailer, bandi, teamleader }: ApiOptions) {
   /** One line of the activity log. */
   const audit = (who: string, action: string, collection = '', recordId = '', label = '', d: Db = db) =>
     d.run('INSERT INTO audit (at, username, action, collection, record_id, label) VALUES (?, ?, ?, ?, ?, ?)', [Date.now(), who.slice(0, 64), action, collection, recordId, label.slice(0, 200)]);
@@ -1035,6 +1036,15 @@ export function createApi({ db, files, backups, maxFile, maxRestore, setupKey, b
         [before, q, q, q, q],
       );
       return json(200, rows.map(r => ({ at: Number(r.at), user: r.username, action: r.action, collection: r.collection, id: r.record_id, label: r.label })));
+    }
+    if (p === '/api/admin/teamleader' && method === 'POST') {
+      if (!teamleader) throw new HttpError(400, 'Su questa versione del CRM Teamleader si importa da file: scegli «Carica file».');
+      const { what } = await readJson(req);
+      try {
+        return json(200, await teamleader(what === 'quotes' ? 'quotes' : 'projects'));
+      } catch (e) {
+        throw new HttpError(400, (e as Error).message);
+      }
     }
     if (p === '/api/admin/backups' && method === 'GET') {
       return json(200, (await backups.list()).filter(b => BACKUP_NAME_RE.test(b.name)).sort((a, b) => stamp(b.name).localeCompare(stamp(a.name))));

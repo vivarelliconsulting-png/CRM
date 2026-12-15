@@ -50,7 +50,26 @@ Un computer dell'ufficio fa da server; tutti gli altri usano il CRM dal browser,
   `npm run password -- locale NomeUtente`. Per la versione online `npm run password -- online NomeUtente` stampa l'SQL da eseguire nel database su Netlify.
 - Se un collega lascia l'azienda: Utenti › elimina il suo accesso (i dati che ha inserito restano).
 
-## 6. Aggiornare il CRM
+## 6. Importare da Teamleader Focus
+
+Progetti › **Da Teamleader** porta nel CRM tutti i progetti di Teamleader (aperti, chiusi e modelli) con i loro task, gruppi, responsabili e clienti.
+Si può ripetere quando si vuole: aggiunge solo ciò che manca, completa i campi vuoti e allinea lo stato di progetti e task a quello di Teamleader, senza creare doppioni.
+
+- **Scarica ora** (solo amministratori, CRM in ufficio): sul computer server apri Chrome con
+  `chrome.exe --remote-debugging-port=9333 --user-data-dir=C:\crm-teamleader`, fai il login a https://focus.teamleader.eu e lascia la finestra aperta.
+  Il CRM legge Teamleader da quella finestra: nessuna password di Teamleader viene salvata.
+- **Carica file** (anche online): con la stessa finestra di Chrome aperta, `node tools/teamleader-export.mjs` crea la cartella `teamleader-export`
+  con `teamleader-raw.json` e `teamleader-preventivi.json` (da caricare qui) e i CSV per Excel o per Progetti/Task/Preventivi › Importa.
+- Arrivano anche le descrizioni dei task e le dipendenze («Dipende da»): se in Teamleader un gruppo blocca un task o un altro gruppo, ogni task del gruppo diventa una dipendenza. Le dipendenze messe a mano nel CRM restano.
+- Responsabili e assegnatari si abbinano per nome agli utenti: crea prima i colleghi con lo stesso nome che hanno in Teamleader.
+- **Preventivi** › **Da Teamleader** fa lo stesso per i preventivi: ognuno diventa un affare con cliente, responsabile, fase, esito e righe (IVA e sconti compresi).
+  Le fasi di Teamleader diventano una pipeline del CRM con lo stesso nome; reimportando, i preventivi già presenti prendono stato, esito e fase di Teamleader.
+- **File dei progetti:** i documenti allegati ai progetti di Teamleader si copiano nei documenti del progetto con lo stesso numero, dal computer server, con
+  `node tools/teamleader-files.mjs http://localhost:3100 9333` (Chrome di debug aperto con il login sia su Teamleader sia sul CRM; importa prima i progetti).
+  Aggiungi `--dry-run` per vedere solo quanti file mancano. Si può rilanciare: copia solo i file che non ci sono ancora.
+  Se un affare ha più versioni del preventivo, si importa quella accettata o, se non c'è, la più recente. Il file da caricare è `teamleader-preventivi.json`.
+
+## 7. Aggiornare il CRM
 
 Sostituisci i file del programma **senza toccare la cartella `data`**, poi `npm install`, `npm run build` e riavvia.
 

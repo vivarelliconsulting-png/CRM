@@ -10,7 +10,7 @@
     "start": "node server/main.ts",
     "password": "node server/nuova-password.ts",
     "lint": "tsc --noEmit",
-    "test": "node src/logic.test.ts && node src/crm.test.ts && node src/calendar.test.ts && node src/folders.test.ts && node src/gcal.test.ts && node src/visura.test.ts && node src/billing.test.ts && node src/xlsx.test.ts && node server/app.test.ts && node server/mail.test.ts && node server/postgres.test.ts"
+    "test": "node src/logic.test.ts && node src/crm.test.ts && node src/calendar.test.ts && node src/folders.test.ts && node src/gcal.test.ts && node src/visura.test.ts && node src/billing.test.ts && node src/xlsx.test.ts && node src/teamleader.test.ts && node server/app.test.ts && node server/mail.test.ts && node server/postgres.test.ts"
   },
   "dependencies": {
     "@netlify/blobs": "^11.1.7",

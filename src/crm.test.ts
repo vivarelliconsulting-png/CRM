@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { DEFAULT_STAGES, type Client, type Deal, type Employee, type Task } from './logic.ts';
 import {
   companyIdFor, splitCompanies, blankCompany, nextRecurrence, copyQuote, addMonths, convertLead, blankLead, funnel, performance, topClients,
-  toCsv, parseCsv, guessMapping, companyFromImport, projectFromImport, taskFromImport, quoteFromImport, importDate, parseAmount, periodStart, describeDealChanges, describeTaskChanges, pipelinesFromStages, allStages, pipelineOf,
+  toCsv, parseCsv, guessMapping, companyFromImport, projectFromImport, taskFromImport, quoteFromImport, importDate, parseAmount, periodStart, describeDealChanges, describeTaskChanges, blockersOf, dependentsOf, createsCycle, unblockedBy, copyDependencies, assignTask, followTask, followsTask, taskUpdates, pipelinesFromStages, allStages, pipelineOf,
   validEmail, campaignHtml, campaignRecipients, unreadByConversation, conversationOf, GENERAL_CHAT, bookingConflict, stampCompletion, nextAssignee, flowTask, flowStats, efficiency, taskFromTemplate, expiredTrash, type Flow, type TrashItem, type TimelineEntry, type Message, type Booking,
 } from './crm.ts';
 import { notProjectFile, notTaskFile } from './csvFields.ts';
@@ -267,7 +267,7 @@ assert.equal(companyFromImport({ name: 'Y', source: 'Segnalatore' }, lists).sour
   assert.equal(quoteFromImport([{ title: 'X', quoteStatus: 'open' }], staff).quoteStatus, 'emesso');
   // Task import: a row of Teamleader's work breakdown.
   const t = taskFromImport({ projectNumber: '97', title: ' Strategia  SEO ', group: 'Pianificazione', status: 'on_hold', startDate: '2027-10-01', due: '15/11/2027', assignee: 'Carlo Vivarelli, Alda Piccioni', workType: 'Amministrazione', billing: 'user_rate' }, staff);
-  assert.deepEqual(t, { title: 'Strategia SEO', status: 'in-attesa', due: '2027-11-15', startDate: '2027-10-01', assigneeId: 'c', group: 'Pianificazione', workType: 'Amministrazione', billing: 'costo-utente' });
+  assert.deepEqual(t, { title: 'Strategia SEO', description: undefined, status: 'in-attesa', due: '2027-11-15', startDate: '2027-10-01', assigneeId: 'c', group: 'Pianificazione', workType: 'Amministrazione', billing: 'costo-utente' });
   assert.equal(taskFromImport({ title: 'X', status: 'done' }, staff).status, 'fatto');
   assert.equal(taskFromImport({ title: 'X', status: 'in_progress', billing: 'parent_fixed_price' }, staff).billing, 'fisso');
   const bare = taskFromImport({ title: 'X' }, staff);
@@ -287,6 +287,48 @@ assert.equal(companyFromImport({ name: 'Y', source: 'Segnalatore' }, lists).sour
     describeTaskChanges(base, { ...base, status: 'in-corso', due: '2026-12-01', assigneeId: 'c', observerIds: ['a'], checklist: [{ id: '1', text: 'Bozza', done: true }] }, names),
     ['stato: In corso', 'responsabile: Carlo Vivarelli', 'scadenza: 01/12/2026', 'osservatori: Alda Piccioni', 'checklist: 1/1 fatte'],
   );
+}
+
+// Dependencies: a task waits on the open tasks it depends on; loops are refused; finishing the last blocker frees it.
+{
+  const t = (id: string, dependsOn?: string[], status: Task['status'] = 'da-fare'): Task => ({ id, projectId: 'p', title: id.toUpperCase(), status, due: '', assigneeId: '', createdAt: 0, dependsOn });
+  const tasks = [t('a'), t('b', ['a']), t('c', ['a', 'b']), t('d', ['x'])];
+  assert.deepEqual(blockersOf(tasks[2], tasks).map(x => x.id), ['a', 'b']);
+  assert.deepEqual(blockersOf(tasks[3], tasks), []); // a deleted task blocks nothing
+  assert.deepEqual(dependentsOf(tasks[0], tasks).map(x => x.id), ['b', 'c']);
+  assert.ok(createsCycle(tasks, 'a', 'c')); // c waits on a: a cannot wait on c
+  assert.ok(createsCycle(tasks, 'a', 'a'));
+  assert.equal(createsCycle(tasks, 'c', 'd'), false);
+  assert.deepEqual(unblockedBy('a', tasks).map(x => x.id), ['b']); // c still waits on b
+  const bDone = tasks.map(x => (x.id === 'b' ? { ...x, status: 'fatto' as const } : x));
+  assert.deepEqual(unblockedBy('a', bDone).map(x => x.id), ['c']);
+  const copies = copyDependencies([t('a2'), t('b2', ['a']), t('c2', ['a', 'zz'])], new Map([['a', 'a2'], ['b', 'b2']]));
+  assert.deepEqual(copies.map(x => x.dependsOn), [undefined, ['a2'], ['a2']]);
+  const names = { employee: () => '', project: () => '', task: (id: string) => id.toUpperCase() };
+  assert.deepEqual(describeTaskChanges(tasks[0], { ...tasks[0], dependsOn: ['b', 'c'] }, names), ['dipende da: «B», «C»']);
+  assert.deepEqual(describeTaskChanges(tasks[1], { ...tasks[1], dependsOn: undefined }, names), ['dipende da: nessuno']);
+}
+
+// Following a task: who assigns it to someone else follows it; its updates by others count as unread until opened.
+{
+  const base: Task = { id: 't', projectId: 'p1', title: 'Strategia', status: 'da-fare', due: '', assigneeId: '', createdAt: 0 };
+  const given = assignTask(base, 'c', 'a'); // Alda gives it to Carlo
+  assert.equal(given.assigneeId, 'c');
+  assert.deepEqual(given.observerIds, ['a']);
+  assert.deepEqual(assignTask(given, 'a', 'a').observerIds, []); // taking it back: the assignee is not also an observer
+  assert.deepEqual(assignTask(base, 'a', 'a').observerIds, []); // taking it yourself
+  assert.deepEqual(assignTask(given, 'c', 'a').observerIds, ['a']); // no duplicates
+  assert.ok(followsTask(given, 'a') && followsTask(given, 'c') && !followsTask(given, 'x') && !followsTask(given, ''));
+  assert.deepEqual(followTask(given, 'x', true).observerIds, ['a', 'x']);
+  assert.deepEqual(followTask(followTask(given, 'x', true), 'x', false).observerIds, ['a']);
+  const e = (at: number, by: string, text: string, ownerId = 't') => ({ id: String(at), ownerType: 'task' as const, ownerId, at, by, kind: 'change' as const, text });
+  const timeline = [e(5, 'a', 'responsabile: Carlo'), e(10, 'c', 'stato: In corso'), e(20, 'c', 'Bozza pronta'), e(30, 'c', 'altro', 'zz')];
+  const u = taskUpdates([given, { ...base, id: 'zz' }], timeline, 'a', { t: 15 }, 0);
+  assert.equal(u.get('t')?.last?.text, 'Bozza pronta');
+  assert.equal(u.get('t')?.unread, 1); // only Carlo's entry after Alda last opened it; her own never counts
+  assert.equal(u.has('zz'), false); // a task she does not follow
+  assert.equal(taskUpdates([given], timeline, 'a', {}, 0).get('t')?.unread, 2); // never opened: everything since following began
+  assert.equal(taskUpdates([given], timeline, 'a', {}, 100).get('t')?.unread, 0);
 }
 
 // Each import refuses the other's file: a task file in Progetti would turn every task into a project.

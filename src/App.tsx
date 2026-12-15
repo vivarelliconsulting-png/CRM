@@ -9,11 +9,12 @@ import {
 import { putFile, deleteFile, openFile, MAX_FILE_BYTES } from './docStore.ts';
 import { Avatar, panel } from './ui.tsx';
 import {
-  pipelinesFromStages, allStages, pipelineOf, splitCompanies, nextRecurrence, copyQuote, convertLead, timelineEntry, describeDealChanges, describeTaskChanges,
+  pipelinesFromStages, allStages, pipelineOf, splitCompanies, nextRecurrence, copyQuote, convertLead, timelineEntry, describeDealChanges, describeTaskChanges, assignTask, followTask, taskUpdates, unblockedBy, copyDependencies,
   blankCompany, blankLead, companyIdFor, companyFromImport, parseAmount, importDate, projectFromImport, taskFromImport, quoteFromImport, squash, DEFAULT_PIPELINE_ID,
   type Company, type Lead, type Pipeline, type TimelineEntry, type TimelineOwner, type TimelineKind,
 } from './crm.ts';
 import { fullName } from './csvFields.ts';
+import { teamleaderPipelineId, type teamleaderQuoteRows } from './teamleader.ts';
 import { CompanyDialog } from './CompanyDialog.tsx';
 import { LeadDialog } from './LeadDialog.tsx';
 import { InvoiceDialog } from './InvoiceDialog.tsx';
@@ -112,6 +113,9 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
   // When each chat was last read on this computer.
   const [lastRead, setLastRead] = useState<Record<string, number>>(() => load('affari.chatLetti', {}));
   useEffect(() => save('affari.chatLetti', lastRead), [lastRead]);
+  // When each followed task was last opened on this computer: its later updates by others are new (Task › Che seguo).
+  const [taskSeen, setTaskSeen] = useState<{ since: number; seen: Record<string, number> }>(() => load('affari.taskVisti', { since: Date.now(), seen: {} }));
+  useEffect(() => save('affari.taskVisti', taskSeen), [taskSeen]);
   // Pipelines replace the single list of stages; until someone edits them, they are built from it.
   const [pipelines, setPipelines] = useSyncedValue<Pipeline[]>('pipelines', whole('pipelines', pipelinesFromStages(whole('stages', DEFAULT_STAGES))));
   const stages = allStages(pipelines); // every stage of every pipeline, for names and colours
@@ -263,6 +267,50 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
     setTimeline(t => [...t, timelineEntry(ownerType, ownerId, meId, kind, text, stageId)]);
   const entriesFor = (ownerType: TimelineOwner, ownerId: string) => timeline.filter(e => e.ownerType === ownerType && e.ownerId === ownerId);
   const comment = (ownerType: TimelineOwner, ownerId: string) => (text: string) => track(ownerType, ownerId, 'comment', text);
+
+  // ---- Following tasks: the ones you are given or observe; their updates by others ----
+  const taskNews = taskUpdates(workTasks, timeline, meId, taskSeen.seen, taskSeen.since);
+  const taskNewsTotal = [...taskNews.values()].reduce((n, u) => n + u.unread, 0);
+  const markTaskSeen = (id: string) => setTaskSeen(s => ({ ...s, seen: { ...s.seen, [id]: Date.now() } }));
+  const assignTaskTo = (id: string, assigneeId: string) => {
+    const t = tasks.find(x => x.id === id);
+    if (!t || t.assigneeId === assigneeId) return;
+    const name = employees.find(e => e.id === assigneeId)?.name ?? '';
+    setTasks(prev => prev.map(x => (x.id === id ? assignTask(x, assigneeId, meId) : x)));
+    track('task', id, 'change', `responsabile: ${name || 'nessuno'}`);
+    if (assigneeId && assigneeId !== meId) log(`ha affidato l'incarico a ${name}`, { type: 'task', id });
+  };
+  /** Tasks just finished free the ones that were waiting only on them: their history says so, and whoever follows them sees it. */
+  const noteUnblocked = (doneIds: string[]) => {
+    const after = tasks.map(t => (doneIds.includes(t.id) ? { ...t, status: 'fatto' as const } : t));
+    const freed = new Set<string>();
+    for (const id of doneIds) {
+      const title = tasks.find(t => t.id === id)?.title ?? '';
+      for (const dep of unblockedBy(id, after)) {
+        if (freed.has(dep.id)) continue;
+        freed.add(dep.id);
+        track('task', dep.id, 'change', `sbloccato: «${title}» è fatto, si può procedere`);
+      }
+    }
+  };
+  const followTaskToggle = (id: string, on: boolean) => {
+    setTasks(prev => prev.map(x => (x.id === id ? followTask(x, meId, on) : x)));
+    if (on) markTaskSeen(id); // what happened before you followed it is not news
+  };
+  // Opening a task reads its news.
+  useEffect(() => { if (taskEdit && !taskEdit.isNew) markTaskSeen(taskEdit.item.id); }, [taskEdit?.item.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  // An update by someone else on a task you follow also pops up as a browser notification, once.
+  const notifiedUpTo = useRef(Date.now());
+  useEffect(() => {
+    const fresh = timeline.filter(e => e.ownerType === 'task' && e.by !== meId && e.at > notifiedUpTo.current && taskNews.has(e.ownerId));
+    if (!fresh.length) return;
+    notifiedUpTo.current = Math.max(...fresh.map(e => e.at));
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    for (const e of fresh) {
+      const t = tasks.find(x => x.id === e.ownerId);
+      new Notification(`Incarico «${t?.title ?? ''}»`, { body: `${employees.find(x => x.id === e.by)?.name ?? 'Qualcuno'}: ${e.text}`, tag: e.id });
+    }
+  }, [timeline.length]); // eslint-disable-line react-hooks/exhaustive-deps
   const firstStageOf = (pipelineId: string) => (pipelines.find(p => p.id === pipelineId) ?? pipelines[0]).stages[0]?.id ?? '';
   const nameOf = {
     client: (id: string) => clients.find(c => c.id === id)?.name ?? '',
@@ -615,11 +663,15 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
   };
   /** Quotes from Excel/CSV (e.g. Teamleader's quotations), one row per line: each "Nr. preventivo" becomes a deal with its quote,
    *  in the first pipeline. A quote number already in the CRM is skipped, so importing the same file twice adds nothing. */
-  const importQuotes = (records: Record<string, string>[]) => {
-    const pipeline = pipelines[0];
+  const importQuotes = (records: Record<string, string>[]) => addQuotes(records, pipelines).count;
+  /** importQuotes, with the pipelines to use (a row's `pipeline` picks one, else the first) and, for Teamleader (syncStatus),
+   *  a deal already in the CRM taking the file's quote status, outcome and stage; its lines only if it has none. */
+  const addQuotes = (records: Record<string, string>[], pipelineList: Pipeline[], syncStatus = false) => {
     const newCompanies: Company[] = [];
     const newClients: Client[] = [];
     const added: Deal[] = [];
+    const synced = new Map<string, Partial<Deal>>();
+    let statusChanged = 0;
     const byNumber = new Map<string, Record<string, string>[]>();
     for (const r of records) {
       const n = squash(r.quoteNumber);
@@ -627,8 +679,25 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
     }
     for (const [number, rows] of byNumber) {
       const q = quoteFromImport(rows, employees);
-      if (!q.title || deals.some(d => d.quoteNumber === number)) continue;
       const r = rows[0];
+      const pipeline = pipelineList.find(p => p.id === r.pipeline) ?? pipelineList[0];
+      const stage = pipeline.stages.find(st => st.name.toLowerCase() === squash(r.stage).toLowerCase());
+      const closedAt = q.outcome === 'aperto' ? undefined : Date.parse(r.closedAt ?? '') || Date.parse(q.quoteAcceptedAt ?? '') || undefined;
+      const existing = deals.find(d => d.quoteNumber === number);
+      if (existing) {
+        if (!syncStatus) continue;
+        const change: Partial<Deal> = {};
+        if (q.quoteStatus !== (existing.quoteStatus ?? 'emesso')) change.quoteStatus = q.quoteStatus;
+        if ((q.quoteAcceptedAt ?? '') !== (existing.quoteAcceptedAt ?? '')) change.quoteAcceptedAt = q.quoteAcceptedAt;
+        if (q.outcome !== existing.outcome) Object.assign(change, { outcome: q.outcome, closedAt: closedAt ?? (q.outcome === 'aperto' ? undefined : Date.now()) });
+        if (stage && pipelineOf(existing) === pipeline.id && existing.stageId !== stage.id) change.stageId = stage.id;
+        const status = Object.keys(change).length > 0;
+        if (!existing.items.length && q.items.length) Object.assign(change, { items: q.items, amount: q.amount });
+        if (Object.keys(change).length) synced.set(existing.id, change);
+        if (status) statusChanged++;
+        continue;
+      }
+      if (!q.title) continue;
       const companyName = squash(r.company);
       const companyId = companyName ? companyIdFor(companyName) : '';
       if (companyId && !companies.some(c => c.id === companyId) && !newCompanies.some(c => c.id === companyId)) newCompanies.push(blankCompany(companyName));
@@ -643,22 +712,68 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
           clientId = c.id;
         }
       }
-      const stage = pipeline.stages.find(st => st.name.toLowerCase() === squash(r.stage).toLowerCase());
-      added.push({ ...blankDeal(pipeline.id, stage?.id ?? ''), ...q, ownerId: q.ownerId || meId, companyId, clientId, startDate: q.quoteDate ?? dateKey(new Date()) });
+      added.push({
+        ...blankDeal(pipeline.id, stage?.id ?? pipeline.stages[0]?.id ?? ''), ...q, ownerId: q.ownerId || meId, companyId, clientId, startDate: q.quoteDate ?? dateKey(new Date()),
+        ...(squash(r.source) && { source: squash(r.source) }),
+        ...(importDate(r.closeDate) && { closeDate: importDate(r.closeDate) }),
+        ...(closedAt && { closedAt }),
+        ...(q.outcome === 'perso' && squash(r.lostReason) && { lostReason: (r.lostReason ?? '').trim() }),
+      });
     }
     if (newCompanies.length) setCompanies(prev => [...prev, ...newCompanies]);
     if (newClients.length) setClients(prev => [...prev, ...newClients]);
-    setDeals(prev => [...added, ...prev]);
+    setDeals(prev => [...added, ...prev.map(d => (synced.has(d.id) ? { ...d, ...synced.get(d.id) } : d))]);
     for (const d of added) track('deal', d.id, 'created', `Preventivo n. ${d.quoteNumber} importato`, d.stageId);
+    for (const [id, c] of synced) {
+      const parts = [
+        c.quoteStatus && `preventivo: ${QUOTE_STATUS_LABELS[c.quoteStatus]}`,
+        c.outcome && `esito: ${c.outcome}`,
+        c.stageId && `fase: ${stageName(c.stageId)}`,
+      ].filter(Boolean);
+      if (parts.length) track('deal', id, 'change', `da Teamleader: ${parts.join(', ')}`, c.stageId);
+    }
     if (added.length) log(`ha importato ${added.length} preventivi`);
-    return added.length;
+    if (statusChanged) log(`ha aggiornato da Teamleader lo stato di ${statusChanged} preventivi`);
+    return { count: added.length + synced.size, added: added.length, statusChanged };
+  };
+  /** Teamleader Focus quotes: each Teamleader pipeline they use becomes (once) a CRM pipeline with the same phases, then the quotes go in. */
+  const importTeamleaderQuotes = ({ rows, pipelines: tlPipelines }: ReturnType<typeof teamleaderQuoteRows>) => {
+    const list = [...pipelines];
+    const fresh: Pipeline[] = [];
+    const grown = new Map<string, Pipeline>();
+    for (const tp of tlPipelines) {
+      const id = teamleaderPipelineId(tp.id);
+      const cur = list.find(p => p.id === id);
+      const palette = (i: number) => DEFAULT_STAGES[i % DEFAULT_STAGES.length].color;
+      if (!cur) {
+        const p: Pipeline = { id, name: tp.name, stages: tp.stages.map((st, i) => ({ id: newId(), name: st.name, color: palette(i) })) };
+        fresh.push(p);
+        list.push(p);
+        continue;
+      }
+      const missing = tp.stages.filter(st => !cur.stages.some(x => x.name.toLowerCase() === st.name.toLowerCase())); // phases added in Teamleader later
+      if (missing.length) {
+        const p = { ...cur, stages: [...cur.stages, ...missing.map((st, i) => ({ id: newId(), name: st.name, color: palette(cur.stages.length + i) }))] };
+        grown.set(id, p);
+        list.splice(list.indexOf(cur), 1, p);
+      }
+    }
+    if (fresh.length || grown.size) setPipelines(prev => [...prev.map(p => grown.get(p.id) ?? p), ...fresh]);
+    const r = addQuotes(rows.map(x => ({ ...x, pipeline: x.pipeline ? teamleaderPipelineId(x.pipeline) : '' })), list, true);
+    const status = r.statusChanged ? ` Stato aggiornato in ${r.statusChanged} ${r.statusChanged === 1 ? 'preventivo' : 'preventivi'}.` : '';
+    const where = fresh.length ? ` Sono nella pipeline «${fresh.map(p => p.name).join('», «')}», creata con le fasi di Teamleader.` : '';
+    return r.count ? `Fatto: ${r.added} preventivi nuovi, ${r.count - r.added} già presenti aggiornati.${status}${where}` : 'Nessuna novità: i preventivi erano già tutti nel CRM e aggiornati.';
   };
   /** Projects from Excel/CSV (e.g. Teamleader's export). A number already in use only fills that project's empty fields,
    *  so importing the same file twice adds nothing and a richer file completes an earlier, thinner import. */
-  const importProjects = (records: Record<string, string>[]) => {
+  const importProjects = (records: Record<string, string>[]) => addProjects(records).count;
+  /** importProjects, also giving the project list as it will be, so tasks imported right after can find the new projects.
+   *  syncStatus (Teamleader): a project already in the CRM takes the status of the file, not only its empty fields. */
+  const addProjects = (records: Record<string, string>[], syncStatus = false) => {
     const newClients: Client[] = [];
     const added: Project[] = [];
     const filled = new Map<string, Partial<Project>>();
+    let statusChanged = 0;
     const now = Date.now();
     for (const r of records) {
       const p = projectFromImport(r, employees);
@@ -669,6 +784,10 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
           const cur = existing[k as keyof Project];
           return v !== undefined && v !== '' && !(Array.isArray(v) && !v.length) && (cur === undefined || cur === '' || (Array.isArray(cur) && !cur.length));
         }));
+        if (syncStatus && squash(r.status) && p.status !== (existing.status ?? 'aperto')) {
+          blanks.status = p.status;
+          statusChanged++;
+        }
         if (Object.keys(blanks).length) filled.set(existing.id, blanks);
         continue;
       }
@@ -691,27 +810,46 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
     setProjects(prev => [...added, ...prev.map(x => (filled.has(x.id) ? { ...x, ...filled.get(x.id) } : x))]);
     if (added.length) log(`ha importato ${added.length} progetti`);
     if (filled.size) log(`ha completato i dati di ${filled.size} progetti importati`);
-    return added.length + filled.size;
+    if (statusChanged) log(`ha aggiornato da Teamleader lo stato di ${statusChanged} progetti`);
+    return { count: added.length + filled.size, statusChanged, all: [...added, ...projects.map(x => (filled.has(x.id) ? { ...x, ...filled.get(x.id) } : x))] };
   };
-  /** Tasks from Excel/CSV, each tied to its project by "Nr. progetto". A task already in that project with the same title and group only gets its empty fields filled (e.g. start dates). */
-  const importTasks = (records: Record<string, string>[]) => {
+  /** Tasks from Excel/CSV, each tied to its project by "Nr. progetto". A task already in that project with the same title and group only gets its empty fields filled (e.g. start dates);
+   *  a title repeated in the file (a recurring task) is matched copy by copy, so every repeat is kept and importing again adds nothing. */
+  const importTasks = (records: Record<string, string>[], inProjects: Project[] = projects) => addTasks(records, inProjects).count;
+  /** importTasks; syncStatus (Teamleader): a task already in the CRM takes the status of the file, not only its empty fields. */
+  const addTasks = (records: Record<string, string>[], inProjects: Project[] = projects, syncStatus = false) => {
     const added: Task[] = [];
+    const statusChanged: { id: string; status: TaskStatus }[] = [];
     const groups = new Map<string, string[]>(); // projectId → group names to add, in file order
     const filled = new Map<string, Partial<Task>>(); // tasks already in the CRM: only their empty fields
     const now = Date.now();
+    const seen = new Map<string, number>(); // project|group|title → rows met so far: a repeated task (e.g. a monthly one) is the k-th of its kind
+    const ids: string[] = []; // the CRM task each record became or matched, '' if skipped (for Teamleader's dependencies)
     for (const r of records) {
       const t = taskFromImport(r, employees);
-      const project = projects.find(p => p.number === Number(squash(r.projectNumber)));
+      const project = inProjects.find(p => p.number === Number(squash(r.projectNumber)));
+      ids.push('');
       if (!t.title || !project) continue;
       const same = (x: Task) => x.projectId === project.id && x.title === t.title && (x.group ?? '') === (t.group ?? '');
-      if (added.some(same)) continue;
-      const existing = tasks.find(same);
+      const key = `${project.id}|${t.group ?? ''}|${t.title}`;
+      const nth = seen.get(key) ?? 0;
+      seen.set(key, nth + 1);
+      const existing = tasks.filter(same)[nth]; // the same file imported again matches each repeat to its own copy
+      if (existing) ids[ids.length - 1] = existing.id;
       if (existing) {
-        const blanks = Object.fromEntries(Object.entries(t).filter(([k, v]) => v !== undefined && v !== '' && [undefined, ''].includes(existing[k as keyof Task] as string)));
+        const blanks: Partial<Task> = Object.fromEntries(Object.entries(t).filter(([k, v]) => v !== undefined && v !== '' && [undefined, ''].includes(existing[k as keyof Task] as string)));
+        if (syncStatus && squash(r.status) && t.status !== existing.status) {
+          // completedAt follows, as when the status is changed by hand (set when done, cleared when reopened)
+          blanks.status = t.status;
+          blanks.completedAt = stampCompletion({ ...existing, status: t.status }, existing, now).completedAt;
+          statusChanged.push({ id: existing.id, status: t.status });
+        }
         if (Object.keys(blanks).length) filled.set(existing.id, blanks);
         continue;
       }
-      added.push({ ...t, id: newId(), projectId: project.id, createdAt: now - added.length, creatorId: meId, order: added.filter(x => x.projectId === project.id && x.group === t.group).length });
+      const id = newId();
+      ids[ids.length - 1] = id;
+      added.push({ ...t, id, projectId: project.id, createdAt: now - added.length, creatorId: meId, order: added.filter(x => x.projectId === project.id && x.group === t.group).length });
       const known = [...(project.groups ?? []), ...(groups.get(project.id) ?? [])];
       if (t.group && !known.includes(t.group)) groups.set(project.id, [...(groups.get(project.id) ?? []), t.group]);
     }
@@ -719,7 +857,41 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
     setTasks(prev => [...prev.map(x => (filled.has(x.id) ? { ...x, ...filled.get(x.id) } : x)), ...added]);
     if (added.length) log(`ha importato ${added.length} incarichi`);
     if (filled.size) log(`ha completato i dati di ${filled.size} incarichi importati`);
-    return added.length + filled.size;
+    for (const c of statusChanged) track('task', c.id, 'change', `stato da Teamleader: ${TASK_COLUMNS.find(col => col.id === c.status)?.name ?? c.status}`);
+    if (statusChanged.length) log(`ha aggiornato da Teamleader lo stato di ${statusChanged.length} incarichi`);
+    return { count: added.length + filled.size, statusChanged: statusChanged.length, ids, all: [...tasks.map(x => (filled.has(x.id) ? { ...x, ...filled.get(x.id) } : x)), ...added] };
+  };
+  /** Teamleader's dependencies (rows' `ref` and `dependsOn`, Teamleader ids) added to the CRM tasks the rows became.
+   *  Dependencies set by hand in the CRM stay: importing only adds. Returns how many tasks got new ones. */
+  const addTeamleaderDependencies = (rows: Record<string, string>[], ids: string[], all: Task[]) => {
+    const crmId = new Map(rows.flatMap((r, i) => (r.ref && ids[i] ? [[r.ref, ids[i]] as [string, string]] : [])));
+    const byId = new Map(all.map(t => [t.id, t]));
+    const more = new Map<string, string[]>();
+    rows.forEach((r, i) => {
+      const t = byId.get(ids[i]);
+      if (!t || !r.dependsOn) return;
+      const wanted = r.dependsOn.split(',').map(ref => crmId.get(ref)).filter((x): x is string => !!x && byId.get(x)?.projectId === t.projectId);
+      const missing = wanted.filter(id => !(t.dependsOn ?? []).includes(id));
+      if (missing.length) more.set(t.id, missing);
+    });
+    if (!more.size) return 0;
+    setTasks(prev => prev.map(x => (more.has(x.id) ? { ...x, dependsOn: [...(x.dependsOn ?? []), ...more.get(x.id)!] } : x)));
+    for (const [id, deps] of more) track('task', id, 'change', `dipende da (Teamleader): ${deps.map(d => `«${byId.get(d)?.title ?? ''}»`).join(', ')}`);
+    log(`ha importato da Teamleader le dipendenze di ${more.size} incarichi`);
+    return more.size;
+  };
+  /** Teamleader Focus: projects first, then their tasks, which find the projects just added by number. Both take Teamleader's status. */
+  const importTeamleader = (projectRows: Record<string, string>[], taskRows: Record<string, string>[]) => {
+    const p = addProjects(projectRows, true);
+    const t = addTasks(taskRows, p.all, true);
+    const linked = addTeamleaderDependencies(taskRows, t.ids, t.all);
+    const changed = [
+      p.statusChanged && `${p.statusChanged} ${p.statusChanged === 1 ? 'progetto' : 'progetti'}`,
+      t.statusChanged && `${t.statusChanged} task`,
+    ].filter(Boolean);
+    const status = changed.length ? ` Stato aggiornato in ${changed.join(' e ')}.` : '';
+    const deps = linked ? ` Dipendenze aggiunte a ${linked} task.` : '';
+    return p.count || t.count || linked ? `Fatto: ${p.count} progetti e ${t.count} task nuovi o completati.${status}${deps}` : 'Nessuna novità: progetti e task erano già tutti nel CRM.';
   };
   const importProducts = (records: Record<string, string>[]) => {
     const added: Product[] = records
@@ -766,6 +938,11 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
             >
               <span className="icon-3d" style={{ '--tile': a.color } as CSSProperties}><Icon className="w-6 h-6" strokeWidth={2.25} aria-hidden /></span>
               <span>{a.label}</span>
+              {a.label === 'Incarichi e progetti' && taskNewsTotal > 0 && (
+                <span className="absolute top-0.5 right-3 min-w-5 h-5 px-1 rounded-full bg-[#ff5752] text-xs font-semibold flex items-center justify-center" aria-label={`${taskNewsTotal} aggiornamenti sugli incarichi che segui`}>
+                  {taskNewsTotal}
+                </span>
+              )}
               {a.label === 'Collaborazione' && unreadTotal > 0 && (
                 <span className="absolute top-0.5 right-3 min-w-5 h-5 px-1 rounded-full bg-[#ff5752] text-xs font-semibold flex items-center justify-center" aria-label={`${unreadTotal} messaggi non letti`}>
                   {unreadTotal}
@@ -814,6 +991,7 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
               >
                 {label}
                 {key === 'messenger' && unreadTotal > 0 && <span className="ml-1.5 px-1.5 rounded-full bg-[#ff5752] text-xs font-semibold">{unreadTotal}</span>}
+                {key === 'incarichi' && taskNewsTotal > 0 && <span className="ml-1.5 px-1.5 rounded-full bg-[#ff5752] text-xs font-semibold" aria-label={`${taskNewsTotal} aggiornamenti`}>{taskNewsTotal}</span>}
               </button>
             ))}
             {readOnly && <span className="ml-auto rounded-full px-3 py-1 bg-white/20 font-semibold whitespace-nowrap">Accesso in sola lettura</span>}
@@ -1084,6 +1262,8 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
               setDealEdit({ deal: copyQuote(d, firstStageOf(pipelineOf(d)), new Date()), isNew: true, focusActivity: false });
             }}
             onImport={importQuotes}
+            onImportTeamleader={importTeamleaderQuotes}
+            canFetchTeamleader={isAdmin}
             onSetStatus={(id, status) => {
               const d = deals.find(x => x.id === id);
               if (!d || (d.quoteStatus ?? 'emesso') === status) return;
@@ -1130,15 +1310,20 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
             onOpenTask={t => setTaskEdit({ item: t, isNew: false })}
             onNewTask={() => setTaskEdit({ item: blankTask('', 'da-fare'), isNew: true })}
             onImport={importTasks}
+            news={taskNews}
+            timelineNames={id => employees.find(e => e.id === id)?.name ?? ''}
+            onFollowTask={followTaskToggle}
             onToggleDone={t => {
               setTasks(prev => prev.map(x => (x.id === t.id ? stampCompletion({ ...x, status: x.status === 'fatto' ? 'da-fare' : 'fatto' }, x, Date.now()) : x)));
               if (t.status !== 'fatto') log("ha completato l'incarico", { type: 'task', id: t.id });
               track('task', t.id, 'change', t.status === 'fatto' ? 'stato: Da fare' : 'stato: Fatto');
+              if (t.status !== 'fatto') noteUnblocked([t.id]);
             }}
             onBulkDone={ids => {
               const open = tasks.filter(t => ids.includes(t.id) && t.status !== 'fatto');
               setTasks(prev => prev.map(x => (open.some(t => t.id === x.id) ? stampCompletion({ ...x, status: 'fatto' }, x, Date.now()) : x)));
               open.forEach(t => { log("ha completato l'incarico", { type: 'task', id: t.id }); track('task', t.id, 'change', 'stato: Fatto'); });
+              noteUnblocked(open.map(t => t.id));
             }}
             onOpenProject={openProject}
           />
@@ -1166,14 +1351,20 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
             invoices={invoices}
             onOpenInvoice={openInvoice}
             onImport={importProjects}
+            onImportTeamleader={importTeamleader}
+            canFetchTeamleader={isAdmin}
             docs={docs}
             onUploadTaskFiles={(taskId, files) => uploadDocs(files, 'task', taskId)}
+            meId={meId}
+            onAssignTask={assignTaskTo}
+            onFollowTask={followTaskToggle}
             onArrangeTasks={(ids, group) => setTasks(prev => prev.map(x => { const i = ids.indexOf(x.id); return i < 0 ? x : { ...x, group, order: i }; }))}
             onMoveTask={(id, status) => {
               const t = tasks.find(x => x.id === id);
               setTasks(prev => prev.map(x => (x.id === id ? stampCompletion({ ...x, status }, x, Date.now()) : x)));
               if (t && status === 'fatto' && t.status !== 'fatto') log("ha completato l'incarico", { type: 'task', id });
               if (t && t.status !== status) track('task', id, 'change', `stato: ${TASK_COLUMNS.find(c => c.id === status)?.name ?? status}`);
+              if (t && status === 'fatto' && t.status !== 'fatto') noteUnblocked([id]);
             }}
           />
         )}
@@ -1425,9 +1616,11 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
               // A new project from a model gets its groups and a fresh, not-started copy of each task.
               p = { ...p, groups: tpl.groups };
               const now = Date.now();
-              const copies = tasks.filter(t => t.projectId === tpl.id).map((t, i): Task => ({
-                ...t, id: newId(), projectId: p.id, status: 'da-fare', due: '', startDate: undefined, createdAt: now + i, creatorId: meId, completedAt: undefined, flowId: undefined,
-              }));
+              const originals = tasks.filter(t => t.projectId === tpl.id);
+              const newIdOf = new Map(originals.map(t => [t.id, newId()]));
+              const copies = copyDependencies(originals.map((t, i): Task => ({
+                ...t, id: newIdOf.get(t.id)!, projectId: p.id, status: 'da-fare', due: '', startDate: undefined, createdAt: now + i, creatorId: meId, completedAt: undefined, flowId: undefined,
+              })), newIdOf);
               setTasks(prev => [...prev, ...copies]);
             }
             setProjects(prev => upsert(prev, p, true));
@@ -1451,20 +1644,28 @@ export default function App({ user, data, onLogout }: { user: Me; data: ServerDa
           task={taskEdit.item}
           isNew={taskEdit.isNew}
           projects={projects}
+          tasks={tasks}
           workTypes={[...new Set(tasks.flatMap(t => (t.workType ? [t.workType] : [])))].sort()}
           employees={employees}
           {...docProps('task', taskEdit.item.id)}
           timeline={entriesFor('task', taskEdit.item.id)}
           onComment={comment('task', taskEdit.item.id)}
-          onSave={t => {
+          onSave={saved => {
+            // Dependencies only within the task's own project (moving it to another project drops them).
+            const sameProject = (saved.dependsOn ?? []).filter(id => saved.projectId && tasks.some(x => x.id === id && x.projectId === saved.projectId));
+            const t: Task = { ...saved, dependsOn: sameProject.length ? sameProject : undefined };
             const was = tasks.find(x => x.id === t.id);
             if (t.status === 'fatto' && was?.status !== 'fatto') log("ha completato l'incarico", { type: 'task', id: t.id });
             if (!was) track('task', t.id, 'created', "Incarico creato");
             else {
-              const changes = describeTaskChanges(was, t, { employee: id => employees.find(e => e.id === id)?.name ?? '', project: id => projects.find(p => p.id === id)?.name ?? '' });
+              const changes = describeTaskChanges(was, t, { employee: id => employees.find(e => e.id === id)?.name ?? '', project: id => projects.find(p => p.id === id)?.name ?? '', task: id => tasks.find(x => x.id === id)?.title ?? '' });
               if (changes.length) track('task', t.id, 'change', changes.join(' · '));
             }
-            setTasks(prev => upsert(prev, stampCompletion(t, prev.find(x => x.id === t.id), Date.now())));
+            // Giving the task to someone else (new or changed assignee) makes you follow it.
+            const given = t.assigneeId !== (was?.assigneeId ?? '') ? assignTask(t, t.assigneeId, meId) : t;
+            if (given.assigneeId && given.assigneeId !== meId && given.assigneeId !== was?.assigneeId) log(`ha affidato l'incarico a ${employees.find(e => e.id === given.assigneeId)?.name ?? ''}`, { type: 'task', id: t.id });
+            setTasks(prev => upsert(prev, stampCompletion(given, prev.find(x => x.id === t.id), Date.now())));
+            if (t.status === 'fatto' && was && was.status !== 'fatto') noteUnblocked([t.id]);
             setTaskEdit(null);
           }}
           onDelete={id => {

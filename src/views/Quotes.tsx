@@ -6,6 +6,8 @@ import type { Invoice } from '../billing.ts';
 import { panel, pageHeader, pageTitle, Avatar, GlassSearch } from '../ui.tsx';
 import { ImportButton } from '../Bulk.tsx';
 import { QUOTE_FIELDS } from '../csvFields.ts';
+import { TeamleaderQuotesButton } from '../TeamleaderImport.tsx';
+import type { teamleaderQuoteRows } from '../teamleader.ts';
 
 interface Props {
   deals: Deal[];
@@ -20,6 +22,8 @@ interface Props {
   onDuplicate?: (deal: Deal) => void; // missing for read-only users
   onSetStatus: (dealId: string, status: QuoteStatus) => void;
   onImport: (rows: Record<string, string>[]) => number;
+  onImportTeamleader: (data: ReturnType<typeof teamleaderQuoteRows>) => string;
+  canFetchTeamleader: boolean;
 }
 
 // Teamleader's pills; 'scaduto' is shown, never stored: a quote not yet accepted or refused past its validity.
@@ -33,7 +37,7 @@ const STATUS_STYLE: Record<QuoteStatus | 'scaduto', string> = {
 const day = (d?: string) => (d ? new Date(`${d}T12:00`).toLocaleDateString('it-IT') : '—');
 
 /** Teamleader's "Preventivi": every issued quote (one per deal), searchable, filterable by status and owner, in pages. */
-export function Quotes({ deals, clients, companies, employees, invoices, now, onOpenDeal, onPreview, onToInvoice, onDuplicate, onSetStatus, onImport }: Props) {
+export function Quotes({ deals, clients, companies, employees, invoices, now, onOpenDeal, onPreview, onToInvoice, onDuplicate, onSetStatus, onImport, onImportTeamleader, canFetchTeamleader }: Props) {
   const [query, setQuery] = useState('');
   const [status, setStatus] = useState<QuoteStatus | 'scaduto' | 'tutti'>('tutti');
   const [owners, setOwners] = useState<string[]>([]);
@@ -80,7 +84,7 @@ export function Quotes({ deals, clients, companies, employees, invoices, now, on
             ))}
           </div>
         )}
-        <span className="ml-auto"><ImportButton what="preventivi" fields={QUOTE_FIELDS} onImport={onImport} /></span>
+        <span className="ml-auto flex gap-2"><ImportButton what="preventivi" fields={QUOTE_FIELDS} onImport={onImport} /><TeamleaderQuotesButton canFetch={canFetchTeamleader} onImport={onImportTeamleader} /></span>
       </header>
       <main className="flex-1 px-4 sm:px-6 pb-6">
         <div className={`${panel} overflow-x-auto`}>
